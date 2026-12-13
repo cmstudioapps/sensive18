@@ -365,6 +365,178 @@ async function checarNaturezaDaImagem(fotoPath) {
 
 ---
 
+### 8. Comparação e Cadastro Facial (Estilo Tela de Bloqueio)
+
+#### O que é um "template" de rosto?
+
+Antes de qualquer código, um conceito: quando a Sensive18 olha para uma foto de rosto, ela não guarda a foto em si — ela extrai um **template**, que é a "impressão digital matemática" daquele rosto. Na prática, é só uma lista de números que a IA calcula a partir da foto, algo como:
+
+```
+[0.023, -0.118, 0.047, 0.291, ...]
+```
+
+Esses números são características abstratas que a rede neural aprendeu a medir — não são coisas legíveis tipo "distância entre os olhos" —, mas o comportamento deles é o que importa:
+
+- Fotos da **mesma pessoa**, mesmo com luz, ângulo, óculos ou barba diferentes, geram listas **parecidas**.
+- Fotos de **pessoas diferentes** geram listas **bem diferentes**.
+- Verificar se é a mesma pessoa é só medir o quanto duas listas se parecem (uma conta chamada similaridade de cosseno) e comparar essa semelhança com um limiar (`threshold`).
+
+É exatamente o que o seu celular guarda quando você cadastra seu rosto para desbloqueio: não a sua foto, e sim esse template.
+
+| | Foto | Template | Hash |
+|---|---|---|---|
+| Mostra o rosto? | Sim | Não | Não |
+| Tamanho | Grande (KBs/MBs) | Pequeno (um array de números) | Pequeno |
+| Duas fotos da mesma pessoa | — | Geram listas **parecidas** | Mudam **completamente** com 1 pixel diferente |
+| Permite medir semelhança? | — | **Sim** (similaridade de cosseno) | **Não** — hash é tudo ou nada |
+
+⚠️ **`similarity` não é uma porcentagem de certeza de ser a mesma pessoa.** Um valor `0.8` não significa "80% de certeza" — é só uma medida de semelhança entre dois vetores. Quem decide se é a mesma pessoa é o `threshold` que você configura.
+
+#### Uso direto: imagem contra imagem
+
+```javascript
+const moderador = require('sensive18');
+
+async function desbloquear(fotoAtual, fotoCadastrada) {
+    // Cada lado aceita link http(s), Base64 (com ou sem prefixo data:image), caminho local ou Buffer.
+    const resultado = await moderador.compararRosto(fotoAtual, fotoCadastrada);
+    // Aliases: compareFace, verificarRosto, verifyFace
+
+    if (resultado.isMatch) {
+        console.log(`Rosto reconhecido! Similaridade: ${resultado.similarity}`);
+    } else {
+        console.log(`Rosto não reconhecido. Motivo: ${resultado.reason}`);
+    }
+}
+```
+
+#### Uso recomendado para produção: cadastro + template
+
+Comparar imagem com imagem funciona, mas em produção o jeito certo é **cadastrar uma vez e guardar só o template**, não a foto. Duas vantagens diretas: você não precisa guardar a foto da pessoa (só um array de números) e cada verificação processa **uma imagem só** (a atual), em vez de reprocessar a foto antiga toda vez.
+
+```javascript
+const moderador = require('sensive18');
+
+// 1. CADASTRO — uma vez, ao criar a conta ou ativar o desbloqueio facial.
+// Pode receber uma foto só, ou um array de fotos da mesma pessoa (frente, esquerda, direita...)
+// para um template mais estável.
+const cadastro = await moderador.cadastrarRosto(['./rosto_frente.jpg', './rosto_lado.jpg']);
+// Alias: enrollFace
+
+if (!cadastro.success) {
+    throw new Error(`Não foi possível cadastrar o rosto: ${cadastro.reason}`);
+}
+
+// 2. ARMAZENAMENTO — guarde só o template (array de números), nunca a foto.
+// Em produção, guarde isto CRIPTOGRAFADO no banco, associado ao usuário.
+await banco.salvarTemplateFacial(usuarioId, JSON.stringify(cadastro.template));
+// cadastro.templateVersion também vale guardar: se o modelo mudar numa versão futura
+// da lib e os descriptors ficarem incompatíveis, é esse campo que avisa — nesse caso o
+// certo é pedir recadastro, nunca comparar template antigo com descriptor novo.
+
+// 3. VERIFICAÇÃO — na tela de bloqueio, cada vez que o usuário tentar entrar.
+const templateSalvo = JSON.parse(await banco.buscarTemplateFacial(usuarioId));
+const verificacao = await moderador.compararRosto(fotoDaCameraAgora, templateSalvo);
+
+if (verificacao.isMatch) {
+    liberarAcesso();
+}
+
+// 4. REVOGAÇÃO — apagar o template do banco revoga o cadastro.
+// Não existe "trocar a senha" de um rosto: se um template vazar, o certo é apagar,
+// pedir recadastro e tratar aquele template vazado como comprometido para sempre.
+await banco.apagarTemplateFacial(usuarioId);
+```
+
+`compararRosto` aceita tanto o array `template` quanto o objeto inteiro que `cadastrarRosto` devolveu (`{ template, templateVersion, ... }`) — os dois funcionam.
+
+#### Exemplo de tela de bloqueio com PIN de reserva
+
+```javascript
+async function tentarDesbloqueio(fotoDaCamera, templateSalvo) {
+    const resultado = await moderador.compararRosto(fotoDaCamera, templateSalvo);
+    if (resultado.isMatch) return liberarAcesso();
+    return pedirPinDeReserva(); // nunca deixe o rosto ser a única porta de entrada
+}
+```
+
+#### Regra "só foto real" (anti-desenho/anime)
+
+Por padrão, **desenho, anime/mangá, ilustração, arte digital, render 3D e imagem gerada por IA nunca cadastram nem desbloqueiam** — nem como foto atual, nem como foto cadastrada. Sem essa camada, um desenho ou avatar gerado a partir da foto de alguém poderia gerar um descriptor parecido o bastante para passar.
+
+Essa checagem usa o próprio classificador CLIP da lib (`verificarImagem`, seção 7) por baixo dos panos — não é um segundo motor. Quando ela reprova, o resultado vem com `reason: 'not-real-photo'` e `imageType` dizendo o que foi detectado (`drawingOrIllustration`, `animeOrManga`, `digitalArt`, `threeDRender` ou `aiGeneratedImage`).
+
+```javascript
+// Desliga a checagem de "foto real" (enfraquece a verificação — evite em produção).
+await moderador.compararRosto(fotoAtual, templateSalvo, { requireRealPhoto: false });
+
+// Ajusta o rigor da checagem (padrão 0.5).
+await moderador.compararRosto(fotoAtual, templateSalvo, { realPhotoThreshold: 0.6 });
+```
+
+Avisos práticos:
+- A primeira verificação baixa o modelo CLIP (a mesma dependência da seção 7).
+- Foto real com filtro pesado, luz muito ruim ou print de tela pode, de vez em quando, ser reprovada por engano. Calibre o `realPhotoThreshold` com fotos reais do seu uso.
+- Se a checagem de natureza falhar por algum motivo interno (modelo não baixou, sem internet na primeira vez, imagem corrompida), a lib **reprova** a imagem (`reason: 'real-photo-check-failed'`) em vez de aprovar — falha fechada, nunca aberta.
+
+#### Formato de retorno de `cadastrarRosto`
+
+```json
+{
+  "success": true,
+  "template": [0.023, -0.118, 0.047, "..."],
+  "templateVersion": 1,
+  "descriptorSize": 512,
+  "samples": 2
+}
+```
+Em falha: `{ "success": false, "reason": "...", "faceCount": 0, "failedSample": 0, "imageType": "...", "realPhotoScore": 0 }`, onde `failedSample` é o índice (começando em `0`) da imagem do array que falhou.
+
+#### Formato de retorno de `compararRosto`
+
+```json
+{
+  "isMatch": true,
+  "similarity": 0.8123,
+  "threshold": 0.65,
+  "faceCount": 1,
+  "reason": "match",
+  "stage": "current",
+  "comparedWith": "template",
+  "imageType": "realPhoto",
+  "realPhotoScore": 0.94
+}
+```
+
+- **`threshold`:** similaridade mínima para considerar a mesma pessoa. Padrão **0.65** (mais rígido que o corte de agrupamento em vídeo da seção 4, porque aqui um falso positivo significa alguém entrando na conta de outra pessoa). Quanto maior, mais rígido — calibre com fotos reais da pessoa e de outras pessoas.
+- **`comparedWith`:** `'image'` ou `'template'`, indicando contra o que a comparação foi feita.
+- **`stage`:** em qual lado deu o problema — `'current'` (a foto de agora) ou `'registered'` (a foto/template cadastrado). No sucesso, vem `'current'`.
+- **`imageType`** e **`realPhotoScore`:** o tipo detectado e o score de "foto real" da imagem do lado que falhou (ou da foto atual, no sucesso). Ficam `null`/`0` quando `requireRealPhoto: false`.
+- **`reason`** possíveis:
+
+| `reason` | Significado |
+|---|---|
+| `match` | Mesma pessoa (similaridade ≥ threshold). |
+| `below-threshold` | Rostos diferentes, ou pessoa não reconhecida com confiança suficiente. |
+| `no-face` | Nenhum rosto detectado na imagem. |
+| `multiple-faces` | Mais de um rosto na imagem — a lib nunca escolhe um rosto entre vários. |
+| `no-descriptor` | Rosto detectado, mas sem descriptor válido extraído. |
+| `not-real-photo` | A imagem foi classificada como desenho/anime/ilustração/arte digital/render 3D/imagem de IA, ou o score de "foto real" ficou abaixo do `realPhotoThreshold`. |
+| `real-photo-check-failed` | A checagem de natureza da imagem falhou internamente — reprovado por segurança. |
+| `invalid-template` | O template cadastrado é inválido (não é um array de números, ou tem `templateVersion` incompatível). |
+| `descriptor-size-mismatch` | Os dois descriptors têm tamanhos diferentes (geralmente indica templates de versões/modelos incompatíveis). |
+
+Os mesmos `reason`s de falha (exceto `invalid-template`, `below-threshold` e `match`) também aparecem em `cadastrarRosto`.
+
+#### ⚠️ Avisos obrigatórios
+
+- **Isto não é prova de vida.** A checagem de natureza reprova desenho e anime, mas uma **foto real de uma foto impressa ou de uma tela continua sendo "foto real"** para o classificador e pode enganar a verificação. Isto não é equivalente ao face unlock de um celular moderno, que usa sensores de profundidade.
+- **Nunca use isto como única barreira** de uma conta sensível. Combine sempre com PIN/senha de reserva e limite de tentativas — essa parte é responsabilidade do app que usa a lib.
+- **Foto cadastrada e `template` são dado biométrico sensível** (sujeito à LGPD): guarde o template criptografado, com consentimento da pessoa, e ofereça uma forma de apagar/revogar o cadastro. O template não é um hash e não dá para "hashear como senha" — a comparação é aproximada, não exata.
+- **SSRF ao passar link:** nunca passe para `compararRosto`/`cadastrarRosto` uma URL vinda direto de um usuário sem validar antes. Baixar uma URL arbitrária a partir do seu servidor é um risco de SSRF (acesso a endereços internos da sua rede). A lib já protege o download (só http/https, timeout de 10s, limite de 10MB, exige `content-type` de imagem), mas decidir quais domínios são confiáveis é responsabilidade do seu app.
+
+---
+
 1. **Anti Memory-Leaks (Vazamento de Memória):** Diferente de implementações ingênuas de IA no Node.js, a biblioteca limpa religiosamente os tensores decodificados do C++ (`imageTensor.dispose()`) após cada processamento.
 2. **Offline Local Models (Whisper e NSFW):** As redes neurais são baixadas localmente. Em nenhum momento a Sensive18 envia arquivos de áudio/imagem dos seus usuários para fora ou precisa de conexão externa para rodar o Whisper ou o NSFW. Funciona 100% offline.
 3. **FFMPEG Inteligente e Estático:** A análise de vídeos e áudios não falha caso o servidor do usuário não tenha ffmpeg instalado no Ubuntu/Windows. A Sensive18 embala seu próprio executável (`ffmpeg-static`), garantindo extração de WAV em segundos.

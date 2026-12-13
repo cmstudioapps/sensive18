@@ -1,6 +1,6 @@
 {
   "name": "sensive18",
-  "version": "1.7.4",
+  "version": "1.8.0",
   "description": "Biblioteca open-source de moderação de conteúdo para Node.js (Detecta nudez, idade e palavras sensíveis offline).",
   "main": "index.js",
   "files": [

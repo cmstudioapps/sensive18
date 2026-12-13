@@ -98,12 +98,49 @@ function config(options = {}) {
     if (options.keepModelsInMemory !== undefined) currentConfig.keepModelsInMemory = options.keepModelsInMemory;
 }
 
+const TAMANHO_MAXIMO_DOWNLOAD_IMAGEM = 10 * 1024 * 1024;
+
+function pareceBase64Puro(str) {
+    return /^[A-Za-z0-9+/]+={0,2}$/.test(str) && str.length % 4 === 0 && str.length > 100;
+}
+
+async function baixarImagemDeLink(url) {
+    const protocolo = url.toLowerCase();
+    if (!protocolo.startsWith('http://') && !protocolo.startsWith('https://')) {
+        throw new Error('Protocolo de link inválido para imagem: apenas http e https são suportados.');
+    }
+    const resposta = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!resposta.ok) {
+        throw new Error(`Falha ao baixar imagem do link (HTTP ${resposta.status}).`);
+    }
+    const contentType = resposta.headers.get('content-type');
+    if (contentType && !contentType.startsWith('image/')) {
+        throw new Error(`O link não aponta para uma imagem (content-type: ${contentType}).`);
+    }
+    const contentLength = resposta.headers.get('content-length');
+    if (contentLength && parseInt(contentLength, 10) > TAMANHO_MAXIMO_DOWNLOAD_IMAGEM) {
+        throw new Error('A imagem do link excede o limite de 10MB.');
+    }
+    const arrayBuffer = await resposta.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    if (buffer.length > TAMANHO_MAXIMO_DOWNLOAD_IMAGEM) {
+        throw new Error('A imagem do link excede o limite de 10MB.');
+    }
+    return buffer;
+}
+
 async function decodificarEntrada(input) {
     let buffer;
     if (typeof input === 'string') {
         if (input.startsWith('data:image')) {
             const base64 = input.replace(/^data:image\/\w+;base64,/, '');
             buffer = Buffer.from(base64, 'base64');
+        } else if (/^https?:\/\//i.test(input)) {
+            buffer = await baixarImagemDeLink(input);
+        } else if (fs.existsSync(input)) {
+            buffer = fs.readFileSync(input);
+        } else if (pareceBase64Puro(input)) {
+            buffer = Buffer.from(input, 'base64');
         } else {
             buffer = fs.readFileSync(input);
         }
@@ -405,6 +442,242 @@ async function estimarIdadeVideo(inputPath, options = {}) {
     });
 }
 
+// ==========================================
+// RECONHECIMENTO FACIAL (CADASTRO E COMPARAÇÃO ESTILO TELA DE BLOQUEIO)
+// ==========================================
+
+function ehTemplateComoPrimeiroParametro(valor) {
+    if (typeof valor === 'string' || Buffer.isBuffer(valor)) return false;
+    return Array.isArray(valor) || (valor !== null && typeof valor === 'object');
+}
+
+function validarTemplateCadastrado(valor) {
+    let vetor = null;
+    if (Array.isArray(valor)) {
+        vetor = valor;
+    } else if (valor && typeof valor === 'object') {
+        if (Array.isArray(valor.template)) vetor = valor.template;
+        else if (Array.isArray(valor.descriptor)) vetor = valor.descriptor;
+        if (valor.templateVersion !== undefined && valor.templateVersion !== 1) return { ok: false };
+    }
+    if (!Array.isArray(vetor) || vetor.length === 0) return { ok: false };
+    if (!vetor.every(v => typeof v === 'number' && Number.isFinite(v))) return { ok: false };
+    return { ok: true, vetor };
+}
+
+function calcularMediaDescritores(descritores) {
+    const tamanho = descritores[0].length;
+    const soma = new Array(tamanho).fill(0);
+    for (const descritor of descritores) {
+        for (let i = 0; i < tamanho; i++) soma[i] += descritor[i];
+    }
+    return soma.map(v => v / descritores.length);
+}
+
+function normalizarVetor(vetor) {
+    let normaQuadrada = 0;
+    for (const v of vetor) normaQuadrada += v * v;
+    const norma = Math.sqrt(normaQuadrada);
+    if (norma === 0) return vetor.slice();
+    return vetor.map(v => v / norma);
+}
+
+/**
+ * Porteiro interno das funções de rosto: garante que a entrada é uma foto REAL
+ * (reprova desenho/anime/ilustração/arte digital/render 3D/imagem de IA, a menos que
+ * options.requireRealPhoto seja false) com exatamente um rosto, e devolve o descriptor
+ * (o vetor de números / "impressão digital" daquele rosto). Não é exportado.
+ */
+async function extrairDescriptorUnico(input, options = {}) {
+    const requireRealPhoto = options.requireRealPhoto !== false;
+    const realPhotoThreshold = options.realPhotoThreshold !== undefined ? options.realPhotoThreshold : 0.5;
+    if (typeof realPhotoThreshold !== 'number' || !Number.isFinite(realPhotoThreshold) || realPhotoThreshold < 0 || realPhotoThreshold > 1) {
+        throw new Error('options.realPhotoThreshold deve ser um número finito entre 0 e 1.');
+    }
+
+    const buffer = await decodificarEntrada(input);
+
+    let imageType = null;
+    let realPhotoScore = 0;
+
+    if (requireRealPhoto) {
+        let natureza;
+        try {
+            natureza = await verificarImagem(buffer);
+        } catch (e) {
+            natureza = { success: false };
+        }
+        if (!natureza || !natureza.success) {
+            return { ok: false, faceCount: 0, reason: 'real-photo-check-failed', imageType: null, realPhotoScore: 0 };
+        }
+        imageType = natureza.type;
+        realPhotoScore = natureza.results && natureza.results.realPhoto !== undefined ? natureza.results.realPhoto : 0;
+        if (imageType !== 'realPhoto' || realPhotoScore < realPhotoThreshold) {
+            return { ok: false, faceCount: 0, reason: 'not-real-photo', imageType, realPhotoScore };
+        }
+    }
+
+    const analiseIdade = await estimarIdade(buffer);
+
+    if (analiseIdade.faceCount === 0) {
+        return { ok: false, faceCount: 0, reason: 'no-face', imageType };
+    }
+    if (analiseIdade.faceCount > 1) {
+        return { ok: false, faceCount: analiseIdade.faceCount, reason: 'multiple-faces', imageType };
+    }
+
+    const descritorBruto = analiseIdade.faces[0].descriptor;
+    if (!descritorBruto || descritorBruto.length === 0) {
+        return { ok: false, faceCount: 1, reason: 'no-descriptor', imageType };
+    }
+
+    return { ok: true, faceCount: 1, descriptor: Array.from(descritorBruto), imageType, realPhotoScore };
+}
+
+/**
+ * Cadastra um rosto e gera o "template": a impressão digital matemática do rosto —
+ * uma lista de números extraída da foto pela IA. Não é a foto (não dá para ver o rosto
+ * nela) nem um hash (hash muda tudo com 1 pixel diferente e não permite medir
+ * semelhança; o template permite). É o que guardar no lugar da foto para verificações
+ * futuras com compararRosto.
+ *
+ * @param {string|Buffer|Array<string|Buffer>} input - Uma imagem (link http(s), Base64
+ *        com ou sem prefixo data:image, caminho local ou Buffer) ou um array de imagens
+ *        da mesma pessoa (frente, esquerda, direita...). Com várias fotos o template
+ *        fica mais estável, tolerando melhor variação de luz, ângulo e aparência.
+ * @param {Object} [options]
+ * @param {boolean} [options.requireRealPhoto=true] - Reprova desenho, anime/mangá,
+ *        ilustração, arte digital, render 3D e imagem gerada por IA (usa o CLIP de
+ *        verificarImagem). Desligar enfraquece a verificação.
+ * @param {number} [options.realPhotoThreshold=0.5] - Score mínimo de "foto real" exigido.
+ * @returns {Promise<Object>} Sucesso: { success: true, template, templateVersion: 1,
+ *          descriptorSize, samples }, onde template é um array de números serializável
+ *          em JSON. Falha: { success: false, reason, faceCount, failedSample, imageType,
+ *          realPhotoScore }.
+ */
+async function cadastrarRosto(input, options = {}) {
+    let imagens;
+    if (Array.isArray(input)) {
+        for (const item of input) {
+            if (typeof item !== 'string' && !Buffer.isBuffer(item)) {
+                throw new Error('cadastrarRosto recebeu um array que não é uma lista de fotos: cada item deve ser um caminho, link, Base64 ou Buffer. Um array de números é um template (vetor), não fotos de cadastro.');
+            }
+        }
+        if (input.length === 0) {
+            throw new Error('cadastrarRosto recebeu um array vazio: envie ao menos uma foto.');
+        }
+        imagens = input;
+    } else {
+        imagens = [input];
+    }
+
+    const descritores = [];
+    for (let i = 0; i < imagens.length; i++) {
+        const extraido = await extrairDescriptorUnico(imagens[i], options);
+        if (!extraido.ok) {
+            return {
+                success: false,
+                reason: extraido.reason,
+                faceCount: extraido.faceCount,
+                failedSample: i,
+                imageType: extraido.imageType,
+                realPhotoScore: extraido.realPhotoScore
+            };
+        }
+        descritores.push(extraido.descriptor);
+    }
+
+    const tamanho = descritores[0].length;
+    for (const d of descritores) {
+        if (d.length !== tamanho) return { success: false, reason: 'descriptor-size-mismatch' };
+    }
+
+    const template = normalizarVetor(calcularMediaDescritores(descritores));
+
+    return { success: true, template, templateVersion: 1, descriptorSize: template.length, samples: imagens.length };
+}
+
+/**
+ * Compara a foto atual de um rosto (ex.: frame da câmera na tela de bloqueio) com uma
+ * foto cadastrada ou com um template já gerado por cadastrarRosto. O template é a
+ * impressão digital matemática do rosto — uma lista de números extraída da foto, não é
+ * a foto nem um hash — e a comparação mede o quanto duas listas se parecem (similaridade
+ * de cosseno) contra um limiar (threshold). similarity NÃO é porcentagem de certeza de
+ * ser a mesma pessoa: é só a medida de semelhança; quem decide é o threshold.
+ *
+ * @param {string|Buffer} imagemAtual - A foto de agora (link http(s), Base64, caminho
+ *        local ou Buffer). Nunca pode ser um template: por segurança, o lado "atual"
+ *        da verificação tem que ser sempre uma imagem de verdade, nunca um template que
+ *        poderia ter vazado e ser apresentado como prova de identidade.
+ * @param {string|Buffer|Array<number>|Object} imagemOuTemplateCadastrado - A foto
+ *        cadastrada (mesmos formatos de imagem) OU o template/objeto retornado por
+ *        cadastrarRosto (array de números, ou objeto com `template`/`descriptor`).
+ * @param {Object} [options]
+ * @param {number} [options.threshold=0.65] - Similaridade mínima para considerar a
+ *        mesma pessoa (0 a 1). Quanto maior, mais rígido.
+ * @param {boolean} [options.requireRealPhoto=true] - Reprova desenho/anime/ilustração/
+ *        arte digital/render 3D/imagem de IA nos lados que forem imagem.
+ * @param {number} [options.realPhotoThreshold=0.5] - Score mínimo de "foto real" exigido.
+ * @returns {Promise<Object>} { isMatch, similarity, threshold, faceCount, reason,
+ *          stage ('current'|'registered'), comparedWith ('image'|'template'), imageType,
+ *          realPhotoScore }.
+ */
+async function compararRosto(imagemAtual, imagemOuTemplateCadastrado, options = {}) {
+    const threshold = options.threshold !== undefined ? options.threshold : 0.65;
+    if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+        throw new Error('options.threshold deve ser um número finito entre 0 e 1.');
+    }
+
+    if (ehTemplateComoPrimeiroParametro(imagemAtual)) {
+        throw new Error('O primeiro parâmetro de compararRosto (imagem atual) precisa ser uma imagem de verdade (link, Base64, caminho ou Buffer) — nunca um template cadastrado.');
+    }
+
+    let templateCadastrado;
+    let comparedWith;
+
+    if (typeof imagemOuTemplateCadastrado === 'string' || Buffer.isBuffer(imagemOuTemplateCadastrado)) {
+        comparedWith = 'image';
+        const registrado = await extrairDescriptorUnico(imagemOuTemplateCadastrado, options);
+        if (!registrado.ok) {
+            return {
+                isMatch: false, similarity: 0, threshold, faceCount: registrado.faceCount,
+                reason: registrado.reason, stage: 'registered', comparedWith,
+                imageType: registrado.imageType, realPhotoScore: registrado.realPhotoScore
+            };
+        }
+        templateCadastrado = registrado.descriptor;
+    } else {
+        comparedWith = 'template';
+        const validado = validarTemplateCadastrado(imagemOuTemplateCadastrado);
+        if (!validado.ok) {
+            return { isMatch: false, similarity: 0, threshold, faceCount: 0, reason: 'invalid-template', stage: 'registered', comparedWith };
+        }
+        templateCadastrado = validado.vetor;
+    }
+
+    const atual = await extrairDescriptorUnico(imagemAtual, options);
+    if (!atual.ok) {
+        return {
+            isMatch: false, similarity: 0, threshold, faceCount: atual.faceCount,
+            reason: atual.reason, stage: 'current', comparedWith,
+            imageType: atual.imageType, realPhotoScore: atual.realPhotoScore
+        };
+    }
+
+    if (atual.descriptor.length !== templateCadastrado.length) {
+        return { isMatch: false, similarity: 0, threshold, faceCount: 1, reason: 'descriptor-size-mismatch', stage: 'current', comparedWith };
+    }
+
+    const similarity = parseFloat(calculateCosineSimilarity(atual.descriptor, templateCadastrado).toFixed(4));
+    const isMatch = similarity >= threshold;
+    return {
+        isMatch, similarity, threshold, faceCount: 1,
+        reason: isMatch ? 'match' : 'below-threshold',
+        stage: 'current', comparedWith,
+        imageType: atual.imageType, realPhotoScore: atual.realPhotoScore
+    };
+}
+
 let clipModel = null;
 async function getClipModel() {
     if (!clipModel) {
@@ -476,8 +749,12 @@ const analyzeText = analisarTexto;
 const analyzeImageText = analisarTextoDeImagem; 
 const addForbiddenWord = adicionarPalavraProibida;
 const removeForbiddenWord = removerPalavraProibida; 
-const analyzeAudioText = analisarAudio; 
+const analyzeAudioText = analisarAudio;
 const analyzeVideoText = analisarTextoDeVideo;
+const enrollFace = cadastrarRosto;
+const compareFace = compararRosto;
+const verificarRosto = compararRosto;
+const verifyFace = compararRosto;
 
 module.exports = {
     config, analisarImagem, analyzeImage, analisarVideo, analyzeVideo,
@@ -485,5 +762,6 @@ module.exports = {
     analisarTexto, analyzeText, analisarTextoDeImagem, analyzeImageText,
     adicionarPalavraProibida, addForbiddenWord, removerPalavraProibida, removeForbiddenWord,
     analisarAudio, analyzeAudioText, analisarTextoDeVideo, analyzeVideoText,
-    verifyComposeImage, verificarImagem
+    verifyComposeImage, verificarImagem,
+    cadastrarRosto, enrollFace, compararRosto, compareFace, verificarRosto, verifyFace
 };
