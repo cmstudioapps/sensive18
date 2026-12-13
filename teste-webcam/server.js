@@ -275,7 +275,11 @@ btnCadastrar.addEventListener('click', async () => {
     const data = await resp.json();
     if (!data.ok || !data.resultado.success) {
       const motivo = data.ok ? data.resultado.reason : data.erro;
-      statusCadastro.textContent = '❌ Falha no cadastro: ' + motivo;
+      let detalhe = '';
+      if (data.ok && (data.resultado.imageType !== undefined || data.resultado.realPhotoScore !== undefined)) {
+        detalhe = ' (imageType: ' + data.resultado.imageType + ', realPhotoScore: ' + data.resultado.realPhotoScore + ')';
+      }
+      statusCadastro.textContent = '❌ Falha no cadastro: ' + motivo + detalhe;
       templateCadastrado = null;
     } else {
       templateCadastrado = data.resultado.template;

@@ -1,7 +1,7 @@
 {
   "name": "sensive18",
-  "version": "1.8.0",
-  "description": "Biblioteca open-source de moderação de conteúdo para Node.js (Detecta nudez, idade e palavras sensíveis offline).",
+  "version": "1.8.1",
+  "description": "Biblioteca open-source de moderação de conteúdo e reconhecimento facial para Node.js: NSFW em imagem/vídeo, estimativa de idade, comparação e cadastro facial, transcrição de áudio (Whisper), OCR e classificação de imagens (CLIP), com filtro de palavrões offline.",
   "main": "index.js",
   "files": [
     "index.js",
@@ -29,12 +29,25 @@
     "nsfwjs",
     "tensorflow",
     "moderation",
+    "content-moderation",
     "image",
     "age-estimation",
     "face-api",
+    "face-recognition",
+    "face-verification",
     "video-moderation",
-    "face-tracking"
+    "face-tracking",
+    "whisper",
+    "ocr",
+    "clip",
+    "profanity-filter"
   ],
   "author": "Caio Multiversando",
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "@tensorflow-models/toxicity": {
+      "@tensorflow/tfjs-converter": "4.22.0",
+      "@tensorflow/tfjs-core": "4.22.0"
+    }
+  }
 }
