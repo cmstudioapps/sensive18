@@ -47,13 +47,15 @@ let currentConfig = {
 // ==========================================
 let dictionarySet = new Set();
 try {
-    const enText = fs.readFileSync(path.join(__dirname, 'dict_en_massive.json'), 'utf8');
+    const enMassiveText = fs.readFileSync(path.join(__dirname, 'dict_en_massive.json'), 'utf8');
+    const enExtraText = fs.readFileSync(path.join(__dirname, 'dict_en.txt'), 'utf8');
     const ptText = fs.readFileSync(path.join(__dirname, 'dict_pt.txt'), 'utf8');
-    
-    const enWords = JSON.parse(enText);
+
+    const enMassiveWords = JSON.parse(enMassiveText);
+    const enExtraWords = enExtraText.split('\n').map(w => w.trim().toLowerCase()).filter(w => w.length > 0);
     const ptWords = ptText.split('\n').map(w => w.trim().toLowerCase()).filter(w => w.length > 0);
-    
-    const badWords = [...new Set([...enWords, ...ptWords])];
+
+    const badWords = [...new Set([...enMassiveWords, ...enExtraWords, ...ptWords])];
     
     leoProfanity.clearList();
     leoProfanity.add(badWords);
@@ -176,13 +178,13 @@ async function runLocalToxicityPipeline(texto) {
     try {
         if (currentConfig.keepModelsInMemory) {
             if (!cachedToxicityModel) cachedToxicityModel = await toxicityCore.load(currentConfig.perspectiveThreshold);
-            if (!cachedTranslationModel) cachedTranslationModel = await pipeline('translation', 'Xenova/opus-mt-roa-en');
+            if (!cachedTranslationModel) cachedTranslationModel = await pipeline('translation', 'Xenova/opus-mt-ROMANCE-en');
             tModel = cachedToxicityModel;
             trModel = cachedTranslationModel;
         } else {
             // Lazy load - não cacheia na variável global
             tModel = await toxicityCore.load(currentConfig.perspectiveThreshold);
-            trModel = await pipeline('translation', 'Xenova/opus-mt-roa-en');
+            trModel = await pipeline('translation', 'Xenova/opus-mt-ROMANCE-en');
         }
 
         const transRes = await trModel(texto);
@@ -333,7 +335,11 @@ async function analisarAudio(inputPath) {
     }
 }
 
-async function analisarImagem(input) {
+async function analisarImagem(input, options = {}) {
+    const threshold = options.threshold !== undefined ? options.threshold : currentConfig.threshold;
+    if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+        throw new Error('options.threshold deve ser um número finito entre 0 e 1.');
+    }
     let buffer; try { buffer = await decodificarEntrada(input); } catch(e) { throw new Error(e.message); }
     const loadedModel = await getNsfwModel();
     let imageTensor;
@@ -342,7 +348,7 @@ async function analisarImagem(input) {
         const predictions = await loadedModel.classify(imageTensor);
         const topCategory = predictions[0].className;
         const explicitScore = (predictions.find(p => p.className === 'Porn')?.probability || 0) + (predictions.find(p => p.className === 'Hentai')?.probability || 0);
-        return { isSafe: explicitScore < currentConfig.threshold, explicitScore: parseFloat(explicitScore.toFixed(4)), topCategory, rawPredictions: predictions };
+        return { isSafe: explicitScore < threshold, explicitScore: parseFloat(explicitScore.toFixed(4)), topCategory, rawPredictions: predictions };
     } finally {
         if (imageTensor) imageTensor.dispose();
     }
@@ -364,7 +370,7 @@ async function analisarVideo(inputPath, options = {}) {
             try {
                 for (const framePath of generatedFiles) {
                     if (!fs.existsSync(framePath)) continue;
-                    const analise = await analisarImagem(fs.readFileSync(framePath));
+                    const analise = await analisarImagem(fs.readFileSync(framePath), options);
                     if (!worstAnalysis || analise.explicitScore > worstAnalysis.explicitScore) worstAnalysis = analise;
                     if (!analise.isSafe) { isVideoSafe = false; break; }
                 }
@@ -387,6 +393,7 @@ function calculateCosineSimilarity(vecA, vecB) {
 }
 
 async function estimarIdade(input, options = {}) {
+    const includeDescriptor = options.includeDescriptor !== false;
     let buffer; try { buffer = await decodificarEntrada(input); } catch(e) { throw new Error(e.message); }
     const loadedHuman = await getHumanModel();
     let imageTensor;
@@ -395,7 +402,8 @@ async function estimarIdade(input, options = {}) {
         const result = await loadedHuman.detect(imageTensor);
         const faces = (result.face || []).map(f => {
             const rawAge = f.age || 0;
-            const faceResult = { age: Math.round(rawAge), gender: f.gender, genderScore: f.genderScore, box: f.box, descriptor: f.embedding || f.descriptor };
+            const faceResult = { age: Math.round(rawAge), gender: f.gender, genderScore: f.genderScore, box: f.box };
+            if (includeDescriptor) faceResult.descriptor = f.embedding || f.descriptor;
             if (options.underAgeCheck !== undefined) {
                 faceResult.isUnderAge = rawAge < options.underAgeCheck;
                 faceResult.underAgeProbability = parseFloat((1 / (1 + Math.exp((rawAge - options.underAgeCheck) * 0.8))).toFixed(4));
@@ -421,7 +429,10 @@ async function estimarIdadeVideo(inputPath, options = {}) {
             try {
                 for (const framePath of generatedFiles) {
                     if (!fs.existsSync(framePath)) continue;
-                    const analiseFrame = await estimarIdade(fs.readFileSync(framePath), options);
+                    // Força includeDescriptor independente do que o chamador passou: a deduplicação de
+                    // pessoas únicas abaixo depende do descriptor, que de qualquer forma é removido de
+                    // cleanFaces antes do retorno.
+                    const analiseFrame = await estimarIdade(fs.readFileSync(framePath), { ...options, includeDescriptor: true });
                     for (const face of analiseFrame.faces) {
                         allFaces.push(face);
                         let isNewPerson = true;
@@ -483,13 +494,15 @@ function normalizarVetor(vetor) {
 }
 
 /**
- * Porteiro interno das funções de rosto: garante que a entrada é uma foto REAL
- * (reprova desenho/anime/ilustração/arte digital/render 3D/imagem de IA, a menos que
- * options.requireRealPhoto seja false) com exatamente um rosto, e devolve o descriptor
- * (o vetor de números / "impressão digital" daquele rosto). Não é exportado.
+ * Porteiro interno das funções de rosto: garante que a entrada tem exatamente um rosto
+ * e devolve o descriptor (o vetor de números / "impressão digital" daquele rosto). Se
+ * options.requireRealPhoto for true, também reprova a imagem quando o score de "foto
+ * real" do CLIP fica abaixo de options.realPhotoThreshold — a decisão é só pelo score,
+ * não importa qual categoria (desenho/anime/arte digital/render 3D/imagem de IA) teve a
+ * maior pontuação entre as 6. Não é exportado.
  */
 async function extrairDescriptorUnico(input, options = {}) {
-    const requireRealPhoto = options.requireRealPhoto !== false;
+    const requireRealPhoto = options.requireRealPhoto === true;
     const realPhotoThreshold = options.realPhotoThreshold !== undefined ? options.realPhotoThreshold : 0.5;
     if (typeof realPhotoThreshold !== 'number' || !Number.isFinite(realPhotoThreshold) || realPhotoThreshold < 0 || realPhotoThreshold > 1) {
         throw new Error('options.realPhotoThreshold deve ser um número finito entre 0 e 1.');
@@ -512,7 +525,12 @@ async function extrairDescriptorUnico(input, options = {}) {
         }
         imageType = natureza.type;
         realPhotoScore = natureza.results && natureza.results.realPhoto !== undefined ? natureza.results.realPhoto : 0;
-        if (imageType !== 'realPhoto' || realPhotoScore < realPhotoThreshold) {
+        // Decide só pelo score de "realPhoto" contra o threshold — não exige que "realPhoto"
+        // seja a categoria vencedora entre as 6 do CLIP. Fotos reais de baixa qualidade
+        // (webcam, pouca luz, compressão) frequentemente perdem a "votação" para
+        // aiGeneratedImage/digitalArt mesmo sendo fotos de verdade; calibre
+        // realPhotoThreshold com fotos reais do seu ambiente.
+        if (realPhotoScore < realPhotoThreshold) {
             return { ok: false, faceCount: 0, reason: 'not-real-photo', imageType, realPhotoScore };
         }
     }
@@ -546,10 +564,13 @@ async function extrairDescriptorUnico(input, options = {}) {
  *        da mesma pessoa (frente, esquerda, direita...). Com várias fotos o template
  *        fica mais estável, tolerando melhor variação de luz, ângulo e aparência.
  * @param {Object} [options]
- * @param {boolean} [options.requireRealPhoto=true] - Reprova desenho, anime/mangá,
- *        ilustração, arte digital, render 3D e imagem gerada por IA (usa o CLIP de
- *        verificarImagem). Desligar enfraquece a verificação.
- * @param {number} [options.realPhotoThreshold=0.5] - Score mínimo de "foto real" exigido.
+ * @param {boolean} [options.requireRealPhoto=false] - Se true, reprova desenho,
+ *        anime/mangá, ilustração, arte digital, render 3D e imagem gerada por IA (usa o
+ *        CLIP de verificarImagem). Desligado por padrão; ligar fortalece a verificação
+ *        contra spoofing com imagens estilizadas/geradas, ao custo de mais processamento
+ *        e de uma primeira chamada que baixa o modelo CLIP.
+ * @param {number} [options.realPhotoThreshold=0.5] - Score mínimo de "foto real" exigido
+ *        quando requireRealPhoto for true.
  * @returns {Promise<Object>} Sucesso: { success: true, template, templateVersion: 1,
  *          descriptorSize, samples }, onde template é um array de números serializável
  *          em JSON. Falha: { success: false, reason, faceCount, failedSample, imageType,
@@ -615,9 +636,12 @@ async function cadastrarRosto(input, options = {}) {
  * @param {Object} [options]
  * @param {number} [options.threshold=0.65] - Similaridade mínima para considerar a
  *        mesma pessoa (0 a 1). Quanto maior, mais rígido.
- * @param {boolean} [options.requireRealPhoto=true] - Reprova desenho/anime/ilustração/
- *        arte digital/render 3D/imagem de IA nos lados que forem imagem.
- * @param {number} [options.realPhotoThreshold=0.5] - Score mínimo de "foto real" exigido.
+ * @param {boolean} [options.requireRealPhoto=false] - Se true, reprova desenho/anime/
+ *        ilustração/arte digital/render 3D/imagem de IA nos lados que forem imagem.
+ *        Desligado por padrão; ligar fortalece a verificação contra spoofing com
+ *        imagens estilizadas/geradas.
+ * @param {number} [options.realPhotoThreshold=0.5] - Score mínimo de "foto real" exigido
+ *        quando requireRealPhoto for true.
  * @returns {Promise<Object>} { isMatch, similarity, threshold, faceCount, reason,
  *          stage ('current'|'registered'), comparedWith ('image'|'template'), imageType,
  *          realPhotoScore }.
@@ -696,9 +720,14 @@ async function verifyComposeImage(entrada) {
     try {
         const buffer = await decodificarEntrada(entrada);
         const model = await getClipModel();
+        // O pipeline do @xenova/transformers só aceita RawImage, string (URL/caminho) ou URL —
+        // um Buffer puro cai no ramo "else" de RawImage.read() e explode com
+        // "Unsupported input type: object". Precisa converter o Buffer para RawImage antes.
+        const { RawImage } = getTransformers();
+        const image = await RawImage.fromBlob(new Blob([buffer]));
         const labels = ["real photo", "drawing or illustration", "anime or manga", "digital art", "3D render", "AI-generated image"];
-        
-        const rawResults = await model(buffer, labels);
+
+        const rawResults = await model(image, labels);
         
         // Mapeia os rótulos do CLIP para chaves camelCase mais limpas
         const keyMap = {

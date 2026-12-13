@@ -1,8 +1,10 @@
 # Sensive18
 
-Um wrapper open-source extremamente simples, rápido e direto ao ponto para **detecção de conteúdo adulto (NSFW)**, nudez, gore, e **estimativa de idade facial** em imagens e vídeos utilizando inteligência artificial diretamente no Node.js (via `@tensorflow/tfjs-node`).
+Um wrapper open-source extremamente simples, rápido e direto ao ponto para **detecção de conteúdo adulto (NSFW)**, nudez, **estimativa de idade facial**, **comparação/cadastro facial**, moderação de texto/áudio e OCR em imagens e vídeos, utilizando inteligência artificial diretamente no Node.js (via `@tensorflow/tfjs-node`).
 
 O Sensive18 esconde toda a complexidade do machine learning (como gerenciamento de tensores 3D, limpeza de memória e carregamento de modelos) e expõe apenas uma API limpa.
+
+> ⚠️ **Não detecta gore/violência.** O classificador de NSFW (seção "Moderação de Imagem/Vídeo", abaixo) é o [NSFWJS](https://github.com/infinitered/nsfwjs) e enxerga só 5 categorias: `Porn`, `Hentai`, `Sexy`, `Neutral`, `Drawing`. Sangue, violência gráfica, armas e automutilação **não são detectados por nenhuma função da lib** — não confie no Sensive18 para esse tipo de conteúdo.
 
 > Todas as funções possuem **aliases em inglês** (`analyzeImage`, `analyzeVideo`, `estimateAge`) para facilitar times internacionais.
 
@@ -13,6 +15,8 @@ O Sensive18 esconde toda a complexidade do machine learning (como gerenciamento 
 ```bash
 npm install sensive18
 ```
+
+O `package.json` já traz um campo `overrides` que resolve um conflito de peer-dependency entre `@tensorflow-models/toxicity` (que pede uma versão antiga do `@tensorflow/tfjs-converter`) e o `@tensorflow/tfjs-node` v4 usado pelo resto da lib — então o `npm install` normal funciona, sem precisar de `--legacy-peer-deps`.
 
 ---
 
@@ -28,6 +32,8 @@ const moderador = require('sensive18');
 // O padrão é 0.8.
 moderador.config({ threshold: 0.8 });
 ```
+
+⚠️ **O padrão `0.8` é liberal, não rígido.** `isSafe` compara `explicitScore` (que é só `Porn` + `Hentai`, a categoria `Sexy` nunca entra nessa soma) contra o `threshold`. Com o padrão, uma imagem com **70% de probabilidade de ser pornografia** (`explicitScore: 0.70`) é considerada `isSafe: true`, porque `0.70 < 0.8`. Se o seu caso de uso exige um corte mais rígido (ex: redes sociais, upload público), baixe o `threshold` — por exemplo `moderador.config({ threshold: 0.3 })` já bloqueia a partir de 30% de probabilidade combinada de `Porn`+`Hentai`. Teste com imagens reais do seu domínio antes de decidir o número.
 
 ---
 
@@ -49,6 +55,9 @@ async function validarUpload(req) {
 
         // Pode ser Base64 vindo do front-end...
         // const analise = await moderador.analyzeImage('data:image/jpeg;base64,...');
+
+        // Quer um corte mais rígido só nesta chamada, sem mudar o threshold global?
+        // const analise = await moderador.analisarImagem('./uploads/foto.jpg', { threshold: 0.3 });
 
         if (!analise.isSafe) {
             console.log(`Foto bloqueada! Nível de nudez: ${analise.explicitScore}`);
@@ -79,9 +88,12 @@ O retorno é sempre uma `Promise` que resolve para um objeto JSON exato:
 }
 ```
 - **`isSafe` (Boolean):** Seu melhor amigo. Já cruza os dados com o `threshold` que você configurou e te diz "sim ou não" direto ao ponto.
-- **`explicitScore` (Number):** A soma das probabilidades das categorias pesadas (`Porn` + `Hentai`). De 0.0 a 1.0.
+- **`explicitScore` (Number):** A soma das probabilidades das categorias pesadas (`Porn` + `Hentai`). De 0.0 a 1.0. **`Sexy` não entra nessa conta** — uma foto 100% classificada como `Sexy` tem `explicitScore` próximo de `0`.
 - **`topCategory` (String):** A classe principal detectada. Pode ser `Porn`, `Hentai`, `Sexy`, `Neutral` ou `Drawing`.
-- **`rawPredictions` (Array):** Os dados matemáticos puros vindos diretamente da rede neural caso queira fazer um cruzamento complexo.
+- **`rawPredictions` (Array):** Os dados matemáticos puros vindos diretamente da rede neural caso queira fazer um cruzamento complexo (por exemplo, somar `Sexy` também se o seu caso de uso exigir isso).
+
+`analisarImagem`/`analyzeImage` aceita um segundo parâmetro `options`:
+- **`options.threshold` (Number, opcional):** sobrescreve o `threshold` global **só nesta chamada**. Útil quando partes diferentes do seu app precisam de rigor diferente (ex: avatar de perfil vs. post público) sem mexer na configuração global compartilhada.
 
 ---
 
@@ -94,7 +106,9 @@ Analisa um arquivo de vídeo de forma silenciosa extraindo e escaneando "keyfram
 const moderador = require('sensive18');
 
 async function checarVideo() {
-    // Opções: { frames: X }. Define quantas partes do vídeo checar (ex: 3 extrai no início, meio e fim).
+    // Opções: { frames: X, threshold: Y }. `frames` define quantas partes do vídeo checar
+    // (ex: 3 extrai no início, meio e fim). `threshold` sobrescreve o threshold global só
+    // nesta chamada (mesma regra de options.threshold da moderação de imagem, acima).
     // O input para vídeos DEVE ser obrigatoriamente um caminho local (String).
     const analise = await moderador.analisarVideo('./video_usuario.mp4', { frames: 3 });
     // Alias: moderador.analyzeVideo()
@@ -121,16 +135,18 @@ async function checarVideo() {
 
 ### 3. Estimativa de Idade e Rosto (Face API)
 
-Localiza um ou mais rostos na foto e detecta matematicamente a provável idade e o gênero. Útil para processos de verificação de conta (KYC) e proteção para menores.
+Localiza um ou mais rostos na foto e estima matematicamente a idade e o gênero prováveis. Útil como **sinal de risco adicional** em fluxos de cadastro/proteção de menores — **não é KYC**.
+
+⚠️ **Isto não é verificação de idade/identidade (KYC).** `age` é uma estimativa visual (a mesma IA erra alguns anos para mais ou para menos, principalmente perto da puberdade) e `underAgeProbability` é uma **curva heurística**, não uma probabilidade calibrada estatisticamente contra uma base real de idades verificadas. Trate os dois como "mais um sinal para revisão humana ou regras adicionais", nunca como a prova final de que alguém é (ou não é) menor de idade. Para verificação de idade de verdade, combine com documento oficial e, quando a lei exigir, um processo de KYC apropriado.
 
 #### Exemplo de Código
 ```javascript
 const moderador = require('sensive18');
 
-async function kyc(fotoDocumento) {
+async function avaliarRiscoDeIdade(foto) {
     // Aceita File Path, Buffer ou Base64
-    // Novo: Você pode passar a opção `underAgeCheck` com a idade alvo.
-    const rosto = await moderador.estimarIdade(fotoDocumento, { underAgeCheck: 18 });
+    // Você pode passar a opção `underAgeCheck` com a idade alvo.
+    const rosto = await moderador.estimarIdade(foto, { underAgeCheck: 18 });
     // Alias: moderador.estimateAge()
 
     if (!rosto.hasFaces) {
@@ -143,7 +159,7 @@ async function kyc(fotoDocumento) {
     rosto.faces.forEach((face, index) => {
         console.log(`Pessoa ${index + 1}: ${face.age} anos, gênero ${face.gender}`);
         if (face.isUnderAge) {
-            console.log(`Certeza de ser menor de idade: ${(face.underAgeProbability * 100).toFixed(1)}%`);
+            console.log(`Sinal de risco de menoridade: ${(face.underAgeProbability * 100).toFixed(1)}%`);
         }
     });
 }
@@ -160,14 +176,17 @@ async function kyc(fotoDocumento) {
       "gender": "female", 
       "genderScore": 0.985, 
       "box": [120, 250, 60, 60],
+      "descriptor": [0.023, -0.118, 0.047, "..."],
       "isUnderAge": true,
       "underAgeProbability": 0.9608
     }
   ]
 }
 ```
-- **`isUnderAge` (Boolean):** Flag opcional presente se você informar o `underAgeCheck`.
-- **`underAgeProbability` (Number):** Uma curva de probabilidade sigmoide (logística) exata variando de 0 a 1 que calcula a distância entre a idade real detectada e o seu limite de verificação. Ex: Se a IA detectar alguém com 12 anos e seu limite é 18, a probabilidade da pessoa de fato ser uma criança será de 99,1%. Se a IA detectar alguém de 17 anos (muito próximo a 18), a probabilidade cai para ~70%. Isso evita falsos positivos drásticos!
+- **`descriptor` (Array\<number\>):** a "impressão digital matemática" do rosto (mesmo conceito da seção 8). **É dado biométrico sensível** — presente em **todo** rosto detectado, com ou sem `underAgeCheck`. Não logue nem guarde esse valor sem necessidade real; se você só precisa de idade/gênero, use `{ includeDescriptor: false }` (veja abaixo) para nem receber o campo.
+- **`isUnderAge` (Boolean):** Flag opcional presente se você informar o `underAgeCheck`. É um sinal de risco, não uma verificação — veja o aviso acima.
+- **`underAgeProbability` (Number):** Uma curva sigmoide (logística) de 0 a 1 que mede a distância entre a idade estimada e o seu limite de verificação — **não é uma probabilidade estatística calibrada** de a pessoa ser menor, é só uma forma de suavizar o corte perto do limite para evitar falsos positivos drásticos. Ex: idade estimada 12 anos com limite 18 → curva em 99,1%. Idade estimada 17 anos (bem perto de 18) → curva cai para ~70%.
+- **`options.includeDescriptor` (Boolean, padrão `true`):** passe `false` para omitir o campo `descriptor` do retorno quando você só precisa de idade/gênero e quer evitar manusear dado biométrico à toa. Não afeta `estimarIdadeVideo`, que **nunca** inclui `descriptor` no retorno (ele é usado internamente para agrupar pessoas e removido antes de devolver).
 
 ---
 
@@ -213,10 +232,10 @@ async function validarIdentidadesNoVideo() {
 O Sensive18 possui uma **arquitetura híbrida de moderação de texto**, o que significa que ele roda super rápido de forma offline, mas pode se tornar incrivelmente inteligente se você der uma chave de API para ele.
 
 #### 1. Modo Offline Padrão (Extrema Velocidade)
-Se você não configurar nada, ele rodará offline usando nossos dicionários embarcados com mais de **2800 palavras** nativas obscenas em Inglês e Português do Brasil em 0 milissegundos.
+Se você não configurar nada, ele rodará offline usando nossos dicionários embarcados com **mais de 4.700 palavras únicas** nativas obscenas em Inglês e Português do Brasil (2.725 do `dict_en_massive.json` + 403 do `dict_en.txt` + 1.995 do `dict_pt.txt`, com sobreposições removidas) em 0 milissegundos. Nenhum download, nenhuma dependência de internet — os três dicionários são arquivos locais que vêm junto com o pacote e são carregados juntos no `require('sensive18')`.
 
 #### 2. Modo IA de Contexto Offline (Pipeline Tradução + Toxicity)
-Se você quer moderar **ameaças reais e ironias**, mas seu servidor **não possui internet** ou sua empresa não permite uso de APIs externas, a Sensive18 possui um motor brutal 100% offline. Ele baixa o tradutor da Hugging Face, traduz o português em tempo real e joga pro motor americano `@tensorflow-models/toxicity`.
+Se você quer moderar **ameaças reais e ironias**, mas seu servidor **não possui internet** ou sua empresa não permite uso de APIs externas, a Sensive18 possui um motor que roda localmente, baseado em tradução + `@tensorflow-models/toxicity`.
 ```javascript
 moderador.config({ 
     useLocalToxicity: true, // Ativa o cérebro offline avançado
@@ -224,6 +243,8 @@ moderador.config({
 });
 ```
 *Aviso:* O modo local exige processamento. Com `keepModelsInMemory: false`, a IA de texto é carregada na RAM e completamente destruída após julgar a frase (Zero RAM state no repouso). Se você tem bastante RAM e quer respostas instantâneas, mude para `true`!
+
+⚠️ **Isto não é 100% offline na primeira vez — e o modelo de toxicidade baixa de novo a cada chamada se `keepModelsInMemory` ficar `false` (o padrão).** Veja a seção **"📡 O que baixa, o que fica em cache, e o que precisa de internet"** logo abaixo para os detalhes de cada modelo (tamanho aproximado, onde fica o cache, e um problema conhecido com o modelo de tradução atual).
 
 #### 3. Modo IA de Contexto Online (Google Perspective)
 Para a análise em tempo real mais poderosa do planeta com peso 0 no seu servidor, nós integramos a biblioteca nativamente com a **Perspective API** (do Google). Basta injetar a chave que o sistema prioriza ela:
@@ -233,6 +254,23 @@ moderador.config({
     perspectiveThreshold: 0.75 
 });
 ```
+⚠️ **Este modo não é offline em nenhum momento.** Com `perspectiveApiKey` configurada, **todo texto analisado é enviado para os servidores do Google** (API Perspective) a cada chamada de `analisarTexto`/`analyzeText` — não é um download único, é tráfego de rede contínuo, e o conteúdo do usuário sai do seu servidor. Avalie se isso é aceitável para o seu caso de uso (dados pessoais, LGPD, etc.) antes de configurar a chave. Se a chamada ao Google falhar (sem internet, rate limit, erro), a lib cai automaticamente para o modo offline (item 2 ou item 1) — note que isso é só um fallback para falhas, não impede o envio nas chamadas que tiveram sucesso.
+
+#### 📡 O que baixa, o que fica em cache, e o que precisa de internet
+
+A Sensive18 mistura modelos **embarcados no pacote** (zero download, funcionam offline desde o `npm install`) com modelos que **baixam sob demanda na primeira vez que a função correspondente é chamada**. É importante saber qual é qual antes de rodar em produção sem internet:
+
+| Recurso | Função(ões) | Baixa algo? | Tamanho aprox. | Onde fica o cache |
+|---|---|---|---|---|
+| NSFW (imagem/vídeo) | `analisarImagem`, `analisarVideo` | **Não.** Modelo MobileNetV2 do NSFWJS já vem dentro do pacote `nsfwjs`. | — | `node_modules/nsfwjs` (instalado via npm, não baixado em runtime) |
+| Rosto/idade/reconhecimento facial | `estimarIdade`, `estimarIdadeVideo`, `cadastrarRosto`, `compararRosto` | **Não.** Modelos do `@vladmandic/human` já vêm dentro do pacote. | — | `node_modules/@vladmandic/human/models` |
+| Transcrição de áudio | `analisarAudio` (e os aliases `analyzeAudioText`/`analyzeVideoText`) | **Sim**, na 1ª chamada. Baixa o Whisper-tiny do Hugging Face. | ~75MB | `node_modules/@xenova/transformers/.cache/` |
+| Natureza da imagem (CLIP) | `verificarImagem`/`verifyComposeImage`, e internamente `compararRosto`/`cadastrarRosto` (checagem "foto real") | **Sim**, na 1ª chamada de qualquer uma dessas funções — elas compartilham o mesmo modelo CLIP. | ~150MB (variante quantizada, que é a usada por padrão) | `node_modules/@xenova/transformers/.cache/` |
+| Tradutor (`useLocalToxicity`) | `analisarTexto`/`analyzeText` com `useLocalToxicity: true` | **Sim**, na 1ª chamada. Baixa o modelo `Xenova/opus-mt-ROMANCE-en` (tradução multi-idiomas românicos → inglês, cobre `pt`/`pt_BR`) do Hugging Face. | ~115MB (variante quantizada, usada por padrão) | `node_modules/@xenova/transformers/.cache/` |
+| Toxicidade (`useLocalToxicity`) | `analisarTexto`/`analyzeText` com `useLocalToxicity: true` | **Sim — e não só na 1ª vez.** Baixa de `tfhub.dev` e `storage.googleapis.com` (não é Hugging Face, não usa o mesmo cache). | Poucos MB | **Nenhum.** Esta lib não persiste esse modelo em disco; com `keepModelsInMemory: false` (o padrão) ele é rebaixado da rede **a cada chamada** de `analisarTexto`. Use `keepModelsInMemory: true` se quiser evitar isso (o custo é manter o modelo na RAM entre chamadas). |
+| Perspective API | `analisarTexto`/`analyzeText` com `perspectiveApiKey` configurada | Não baixa modelo, mas **envia o texto do usuário para o Google a cada chamada** (ver aviso acima). | — | — (não roda local) |
+
+Resumindo: **a primeira chamada de Whisper, CLIP ou do tradutor local precisa de internet** (as seguintes já usam o cache em disco e funcionam offline); **o modo de toxicidade local precisa de internet em toda chamada**, a menos que você ligue `keepModelsInMemory: true`; e **o Perspective precisa de internet sempre**, por design (é uma API externa).
 
 #### Exemplo de Código (Chat e Textos)
 *(Nota: A partir da versão 1.5, a função analisarTexto passa a ser assíncrona)*
@@ -292,7 +330,7 @@ A Sensive18 também é capaz de **"ouvir"** arquivos de vídeo ou áudio e julga
 
 Isso é feito embutindo uma versão super otimizada do modelo **Whisper (da OpenAI)** rodando 100% de forma local no seu servidor, sem APIs pagas!
 
-*(Aviso: Na primeira vez que a função rodar, ela baixará automaticamente os pesos do modelo local `whisper-tiny` de aprox. 75MB).*
+*(Aviso: Na primeira vez que a função rodar, ela baixará automaticamente os pesos do modelo local `whisper-tiny` de aprox. 75MB, vindos do Hugging Face. Essa primeira chamada precisa de internet; o modelo fica em cache em `node_modules/@xenova/transformers/.cache/` e as chamadas seguintes rodam offline. Veja a tabela completa na seção 5.)*
 
 #### Exemplo de Código (Speech-to-Text em Moderação)
 ```javascript
@@ -327,6 +365,8 @@ O retorno cruza perfeitamente com a Moderação de Texto.
 ### 7. Classificação e Natureza Visual de Imagens (CLIP AI Offline)
 
 A Sensive18 possui um recurso avançado para identificar a natureza visual de imagens utilizando IA local (modelo CLIP). Ele classifica se a imagem é uma fotografia real, desenho, anime, arte digital, render 3D ou se há indícios de ter sido gerada por inteligência artificial.
+
+*Aviso: a primeira chamada a `verificarImagem`/`verifyComposeImage` (ou a primeira comparação/cadastro facial da seção 8, que usa esse mesmo modelo por baixo dos panos) baixa o modelo CLIP (~150MB) do Hugging Face e precisa de internet; depois disso ele fica em cache local (`node_modules/@xenova/transformers/.cache/`) e roda offline. Veja a tabela completa na seção 5.*
 
 #### Exemplo de Código
 ```javascript
@@ -462,22 +502,25 @@ async function tentarDesbloqueio(fotoDaCamera, templateSalvo) {
 
 #### Regra "só foto real" (anti-desenho/anime)
 
-Por padrão, **desenho, anime/mangá, ilustração, arte digital, render 3D e imagem gerada por IA nunca cadastram nem desbloqueiam** — nem como foto atual, nem como foto cadastrada. Sem essa camada, um desenho ou avatar gerado a partir da foto de alguém poderia gerar um descriptor parecido o bastante para passar.
+⚠️ **Desligada por padrão.** Por padrão, `compararRosto`/`cadastrarRosto` **não** checam se a imagem é uma foto real — um desenho, anime/mangá, ilustração, arte digital, render 3D ou imagem gerada por IA a partir do rosto de alguém pode gerar um descriptor parecido o bastante pra cadastrar ou desbloquear, já que essa camada de proteção não roda a menos que você ligue.
 
-Essa checagem usa o próprio classificador CLIP da lib (`verificarImagem`, seção 7) por baixo dos panos — não é um segundo motor. Quando ela reprova, o resultado vem com `reason: 'not-real-photo'` e `imageType` dizendo o que foi detectado (`drawingOrIllustration`, `animeOrManga`, `digitalArt`, `threeDRender` ou `aiGeneratedImage`).
+Para ativar essa proteção extra, passe `requireRealPhoto: true`:
 
 ```javascript
-// Desliga a checagem de "foto real" (enfraquece a verificação — evite em produção).
-await moderador.compararRosto(fotoAtual, templateSalvo, { requireRealPhoto: false });
+// Liga a checagem de "foto real" (fortalece a verificação contra desenho/anime/IA).
+await moderador.compararRosto(fotoAtual, templateSalvo, { requireRealPhoto: true });
 
-// Ajusta o rigor da checagem (padrão 0.5).
-await moderador.compararRosto(fotoAtual, templateSalvo, { realPhotoThreshold: 0.6 });
+// Com a checagem ligada, dá pra ajustar o rigor dela também (padrão 0.5).
+await moderador.compararRosto(fotoAtual, templateSalvo, { requireRealPhoto: true, realPhotoThreshold: 0.6 });
 ```
 
+Quando ligada, essa checagem usa o próprio classificador CLIP da lib (`verificarImagem`, seção 7) por baixo dos panos — não é um segundo motor. O CLIP dá um score de 0 a 1 para `realPhoto` dentre 6 categorias concorrentes (`drawingOrIllustration`, `animeOrManga`, `digitalArt`, `threeDRender`, `aiGeneratedImage`); a aprovação depende **só** desse score contra o `realPhotoThreshold` — **não importa se `realPhoto` foi ou não a categoria de maior pontuação entre as 6.** Quando reprova, o resultado vem com `reason: 'not-real-photo'`, `imageType` (a categoria que teve a maior pontuação, só informativo) e `realPhotoScore` (o número que realmente decidiu).
+
 Avisos práticos:
-- A primeira verificação baixa o modelo CLIP (a mesma dependência da seção 7).
-- Foto real com filtro pesado, luz muito ruim ou print de tela pode, de vez em quando, ser reprovada por engano. Calibre o `realPhotoThreshold` com fotos reais do seu uso.
-- Se a checagem de natureza falhar por algum motivo interno (modelo não baixou, sem internet na primeira vez, imagem corrompida), a lib **reprova** a imagem (`reason: 'real-photo-check-failed'`) em vez de aprovar — falha fechada, nunca aberta.
+- Se você lida com verificação de identidade/desbloqueio de conta de verdade, **recomendamos ligar `requireRealPhoto: true`** — o padrão vem desligado para não forçar todo mundo a baixar o modelo CLIP (~150MB, seção 5) e pagar o custo de processamento extra só por usar comparação facial básica.
+- A primeira verificação com `requireRealPhoto: true` baixa o modelo CLIP (a mesma dependência da seção 7).
+- **Calibre `realPhotoThreshold` com fotos reais do seu ambiente antes de confiar nisso.** Fotos de webcam com pouca luz/compressão costumam tirar score baixo de `realPhoto` no CLIP (às vezes `0.1`–`0.25`, mesmo sendo foto de verdade), enquanto `imageType` aparece como `aiGeneratedImage`/`digitalArt` — isso é uma limitação conhecida do CLIP nessa tarefa, não um defeito da lib. Um `realPhotoThreshold` baixo o bastante pra deixar fotos reais passarem também deixa mais fácil um desenho/imagem de IA passar — não existe valor universal "certo", teste com as fotos reais do seu caso de uso.
+- Com a checagem ligada, se ela falhar por algum motivo interno (modelo não baixou, sem internet na primeira vez, imagem corrompida), a lib **reprova** a imagem (`reason: 'real-photo-check-failed'`) em vez de aprovar — falha fechada, nunca aberta.
 
 #### Formato de retorno de `cadastrarRosto`
 
@@ -511,7 +554,7 @@ Em falha: `{ "success": false, "reason": "...", "faceCount": 0, "failedSample": 
 - **`threshold`:** similaridade mínima para considerar a mesma pessoa. Padrão **0.65** (mais rígido que o corte de agrupamento em vídeo da seção 4, porque aqui um falso positivo significa alguém entrando na conta de outra pessoa). Quanto maior, mais rígido — calibre com fotos reais da pessoa e de outras pessoas.
 - **`comparedWith`:** `'image'` ou `'template'`, indicando contra o que a comparação foi feita.
 - **`stage`:** em qual lado deu o problema — `'current'` (a foto de agora) ou `'registered'` (a foto/template cadastrado). No sucesso, vem `'current'`.
-- **`imageType`** e **`realPhotoScore`:** o tipo detectado e o score de "foto real" da imagem do lado que falhou (ou da foto atual, no sucesso). Ficam `null`/`0` quando `requireRealPhoto: false`.
+- **`imageType`** e **`realPhotoScore`:** o tipo detectado e o score de "foto real" da imagem do lado que falhou (ou da foto atual, no sucesso). Ficam `null`/`0` quando a checagem de "foto real" está desligada — que é o padrão; veja `requireRealPhoto` na seção 8.
 - **`reason`** possíveis:
 
 | `reason` | Significado |
@@ -521,7 +564,7 @@ Em falha: `{ "success": false, "reason": "...", "faceCount": 0, "failedSample": 
 | `no-face` | Nenhum rosto detectado na imagem. |
 | `multiple-faces` | Mais de um rosto na imagem — a lib nunca escolhe um rosto entre vários. |
 | `no-descriptor` | Rosto detectado, mas sem descriptor válido extraído. |
-| `not-real-photo` | A imagem foi classificada como desenho/anime/ilustração/arte digital/render 3D/imagem de IA, ou o score de "foto real" ficou abaixo do `realPhotoThreshold`. |
+| `not-real-photo` | Só aparece com `requireRealPhoto: true`. O score de "foto real" do CLIP ficou abaixo do `realPhotoThreshold` (independente de qual categoria — `drawingOrIllustration`, `animeOrManga`, `digitalArt`, `threeDRender`, `aiGeneratedImage` — teve a maior pontuação). |
 | `real-photo-check-failed` | A checagem de natureza da imagem falhou internamente — reprovado por segurança. |
 | `invalid-template` | O template cadastrado é inválido (não é um array de números, ou tem `templateVersion` incompatível). |
 | `descriptor-size-mismatch` | Os dois descriptors têm tamanhos diferentes (geralmente indica templates de versões/modelos incompatíveis). |
@@ -530,7 +573,7 @@ Os mesmos `reason`s de falha (exceto `invalid-template`, `below-threshold` e `ma
 
 #### ⚠️ Avisos obrigatórios
 
-- **Isto não é prova de vida.** A checagem de natureza reprova desenho e anime, mas uma **foto real de uma foto impressa ou de uma tela continua sendo "foto real"** para o classificador e pode enganar a verificação. Isto não é equivalente ao face unlock de um celular moderno, que usa sensores de profundidade.
+- **Isto não é prova de vida.** Mesmo com `requireRealPhoto: true` ligado, a checagem de natureza reprova desenho e anime, mas uma **foto real de uma foto impressa ou de uma tela continua sendo "foto real"** para o classificador e pode enganar a verificação. Isto não é equivalente ao face unlock de um celular moderno, que usa sensores de profundidade. **Sem `requireRealPhoto: true` (o padrão), nem desenho/anime/IA são barrados** — veja a seção 8.
 - **Nunca use isto como única barreira** de uma conta sensível. Combine sempre com PIN/senha de reserva e limite de tentativas — essa parte é responsabilidade do app que usa a lib.
 - **Foto cadastrada e `template` são dado biométrico sensível** (sujeito à LGPD): guarde o template criptografado, com consentimento da pessoa, e ofereça uma forma de apagar/revogar o cadastro. O template não é um hash e não dá para "hashear como senha" — a comparação é aproximada, não exata.
 - **SSRF ao passar link:** nunca passe para `compararRosto`/`cadastrarRosto` uma URL vinda direto de um usuário sem validar antes. Baixar uma URL arbitrária a partir do seu servidor é um risco de SSRF (acesso a endereços internos da sua rede). A lib já protege o download (só http/https, timeout de 10s, limite de 10MB, exige `content-type` de imagem), mas decidir quais domínios são confiáveis é responsabilidade do seu app.
@@ -538,7 +581,7 @@ Os mesmos `reason`s de falha (exceto `invalid-template`, `below-threshold` e `ma
 ---
 
 1. **Anti Memory-Leaks (Vazamento de Memória):** Diferente de implementações ingênuas de IA no Node.js, a biblioteca limpa religiosamente os tensores decodificados do C++ (`imageTensor.dispose()`) após cada processamento.
-2. **Offline Local Models (Whisper e NSFW):** As redes neurais são baixadas localmente. Em nenhum momento a Sensive18 envia arquivos de áudio/imagem dos seus usuários para fora ou precisa de conexão externa para rodar o Whisper ou o NSFW. Funciona 100% offline.
+2. **Processamento local:** NSFW, estimativa de idade e reconhecimento facial rodam com modelos **já embarcados no pacote** (zero download). Whisper, CLIP e o tradutor local baixam seus pesos uma vez (na primeira chamada de cada recurso) e depois rodam offline a partir do cache em disco. Em nenhum desses casos a Sensive18 envia arquivos de áudio/imagem dos seus usuários para fora. **Exceções:** o modo de toxicidade local rebaixa seu modelo a cada chamada (a menos que você use `keepModelsInMemory: true`), e o modo Perspective API envia o texto analisado para o Google a cada chamada, por design. Veja a tabela completa na seção 5.
 3. **FFMPEG Inteligente e Estático:** A análise de vídeos e áudios não falha caso o servidor do usuário não tenha ffmpeg instalado no Ubuntu/Windows. A Sensive18 embala seu próprio executável (`ffmpeg-static`), garantindo extração de WAV em segundos.
 
 ## ⚖️ Licença
