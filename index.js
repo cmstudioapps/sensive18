@@ -74,7 +74,13 @@ async function getNsfwModel() {
 
 async function getHumanModel() {
     if (!humanModel) {
-        const modelPath = 'file://' + path.join(__dirname, 'node_modules', '@vladmandic/human', 'models');
+        // require.resolve acha o pacote onde quer que o npm tenha colocado ele (hoisted no
+        // node_modules raiz do consumidor, ou aninhado aqui dentro) — path.join(__dirname, 'node_modules', ...)
+        // só funcionava no segundo caso, e quebrava silenciosamente (modelo nunca carregava) no primeiro.
+        // Não dá pra resolver '@vladmandic/human/package.json' direto: o "exports" do pacote não
+        // expõe esse subpath. Em vez disso, resolve o entrypoint (dist/human.node.js) e sobe um nível.
+        const humanEntry = require.resolve('@vladmandic/human');
+        const modelPath = 'file://' + path.join(path.dirname(path.dirname(humanEntry)), 'models');
         const HumanClass = humanCore.Human || humanCore;
         humanModel = new HumanClass({
             backend: 'tensorflow', modelBasePath: modelPath,
