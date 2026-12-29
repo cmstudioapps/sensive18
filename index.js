@@ -2,11 +2,9 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const https = require('https');
-const tf = require('@tensorflow/tfjs-node');
 const nsfwjs = require('nsfwjs');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegStatic = require('ffmpeg-static');
-const humanCore = require('@vladmandic/human').default || require('@vladmandic/human');
 const leoProfanity = require('leo-profanity');
 const Tesseract = require('tesseract.js');
 const { WaveFile } = require('wavefile');
@@ -26,6 +24,34 @@ function getTransformers() {
         }
     }
     return transformersCore;
+}
+
+// ==========================================
+// BACKEND DE TENSORES
+// ==========================================
+
+// @tensorflow/tfjs-node é um binário nativo (.node) atrelado à ABI do Node em que foi
+// instalado — carregá-lo é o que trava apps Electron empacotados (ABI diferente do Node do
+// sistema, sem rebuild específico). Por isso o require é lazy: só acontece na primeira vez
+// que alguma função realmente precisa dele, em vez de travar o `require('sensive18')`
+// inteiro mesmo em apps que nunca usam NSFW/rosto.
+let tfNode = null;
+function getTfNode() {
+    if (!tfNode) tfNode = require('@tensorflow/tfjs-node');
+    return tfNode;
+}
+
+// O pacote @vladmandic/human também precisa ser lazy pelo mesmo motivo: a build padrão
+// (dist/human.node.js) já importa @tensorflow/tfjs-node embutido dentro dela mesma — ou
+// seja, um simples `require('@vladmandic/human')` no topo do arquivo já carregava o
+// binário nativo, independente de qualquer configuração nossa.
+let humanCoreCache = null;
+function getHumanCore() {
+    if (!humanCoreCache) {
+        const mod = require('@vladmandic/human');
+        humanCoreCache = mod.default || mod;
+    }
+    return humanCoreCache;
 }
 
 let nsfwModel = null;
@@ -81,7 +107,12 @@ async function getHumanModel() {
         // expõe esse subpath. Em vez disso, resolve o entrypoint (dist/human.node.js) e sobe um nível.
         const humanEntry = require.resolve('@vladmandic/human');
         const modelPath = 'file://' + path.join(path.dirname(path.dirname(humanEntry)), 'models');
+
+        getTfNode(); // garante que o backend tensorflow (nativo) já está registrado
+
+        const humanCore = getHumanCore();
         const HumanClass = humanCore.Human || humanCore;
+
         humanModel = new HumanClass({
             backend: 'tensorflow', modelBasePath: modelPath,
             face: { enabled: true, detector: { return: true }, mesh: { enabled: false }, iris: { enabled: false }, emotion: { enabled: false }, description: { enabled: true } },
@@ -350,7 +381,7 @@ async function analisarImagem(input, options = {}) {
     const loadedModel = await getNsfwModel();
     let imageTensor;
     try {
-        imageTensor = tf.node.decodeImage(buffer, 3);
+        imageTensor = getTfNode().node.decodeImage(buffer, 3);
         const predictions = await loadedModel.classify(imageTensor);
         const topCategory = predictions[0].className;
         const explicitScore = (predictions.find(p => p.className === 'Porn')?.probability || 0) + (predictions.find(p => p.className === 'Hentai')?.probability || 0);
@@ -404,7 +435,7 @@ async function estimarIdade(input, options = {}) {
     const loadedHuman = await getHumanModel();
     let imageTensor;
     try {
-        imageTensor = tf.node.decodeImage(buffer, 3);
+        imageTensor = getTfNode().node.decodeImage(buffer, 3);
         const result = await loadedHuman.detect(imageTensor);
         const faces = (result.face || []).map(f => {
             const rawAge = f.age || 0;
