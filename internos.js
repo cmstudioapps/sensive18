@@ -346,7 +346,11 @@ function analisarDicionario(texto, listaProibida) {
 // URL certa em cada sistema.
 function urlDosModelosHuman(entryDoPacote) {
     const pastaModelos = path.join(path.dirname(path.dirname(entryDoPacote)), 'models');
-    return pathToFileURL(pastaModelos).href;
+    // pathToFileURL codifica espaço como %20, mas o carregador de arquivos
+    // do tfjs-node não decodifica: pasta com espaço no caminho (ex.:
+    // "scanETE piloto") virava "modelo não existe". Espaço literal resolve
+    // sem voltar às barras invertidas do Windows.
+    return pathToFileURL(pastaModelos).href.replace(/%20/g, ' ');
 }
 
 function comandoInstalarSharp(platform, arch) {
