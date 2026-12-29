@@ -236,7 +236,7 @@ async function validarIdentidadesNoVideo() {
 O Sensive18 possui uma **arquitetura híbrida de moderação de texto**, o que significa que ele roda super rápido de forma offline, mas pode se tornar incrivelmente inteligente se você der uma chave de API para ele.
 
 #### 1. Modo Offline Padrão (Extrema Velocidade)
-Se você não configurar nada, ele rodará offline usando nossos dicionários embarcados com **mais de 4.700 palavras únicas** nativas obscenas em Inglês e Português do Brasil (2.725 do `dict_en_massive.json` + 403 do `dict_en.txt` + 1.995 do `dict_pt.txt`, com sobreposições removidas) em 0 milissegundos. Nenhum download, nenhuma dependência de internet — os três dicionários são arquivos locais que vêm junto com o pacote e são carregados juntos no `require('sensive18')`.
+Se você não configurar nada, ele rodará offline usando nossos dicionários embarcados com **mais de 4.700 palavras únicas** nativas obscenas em Inglês e Português do Brasil (2.725 do `dict_en_massive.json` + 403 do `dict_en.txt` + 1.995 do `dict_pt.txt`, com sobreposições removidas) em 0 milissegundos. Nenhum download, nenhuma dependência de internet — os três dicionários são arquivos locais que vêm junto com o pacote e são carregados juntos no `require('sensive18')`. A busca ignora acento e caixa (`cú` e `cu` são a mesma entrada) e encontra também **frases** do dicionário (ex.: `filho da puta`), que aparecem inteiras em `badWordsFound` e são censuradas inteiras em `censoredText`.
 
 #### 2. Modo IA de Contexto Offline (Pipeline Tradução + Toxicity)
 Se você quer moderar **ameaças reais e ironias**, mas seu servidor **não possui internet** ou sua empresa não permite uso de APIs externas, a Sensive18 possui um motor que roda localmente, baseado em tradução + `@tensorflow-models/toxicity`.
@@ -363,9 +363,12 @@ O retorno cruza perfeitamente com a Moderação de Texto.
   "transcription": "Seu otário, eu vou acabar com você!",
   "badWordsFound": ["otário"],
   "censoredText": "Seu ******, eu vou acabar com você!",
-  "source": "offline-dictionary" 
+  "source": "offline-dictionary",
+  "durationSeconds": 4.25
 }
 ```
+
+Opções de `analisarAudio(caminho, options)`: `language` (ex.: `"portuguese"` — sem ele o Whisper detecta o idioma sozinho) e `maxDurationSeconds` (recusa áudio mais longo que o limite, antes de transcrever). Áudio longo é transcrito em janelas de 30s automaticamente. O caminho precisa ser arquivo local — URL não é aceita.
 
 ---
 
@@ -625,6 +628,7 @@ async function baterPonto(fotoDaCamera) {
 
 - **`matches` (Array):** todos os candidatos da lista que bateram o `threshold`, ordenados do mais parecido pro menos parecido. Pode ter mais de um item — na prática, dois templates diferentes raramente cruzam o mesmo threshold alto com a mesma foto, mas se acontecer, trate como ambíguo (ex.: pedir confirmação manual) em vez de confiar cegamente no primeiro.
 - **`bestMatch`:** `matches[0]`, ou `null` se ninguém bateu.
+- **`marginToSecondBest`:** diferença de similaridade entre o melhor e o segundo colocado (`null` se só um passou do threshold). Margem pequena = identificação ambígua, mesmo com o melhor acima do threshold — considere pedir confirmação (PIN/senha) nesses casos.
 - **`index`:** a posição do item dentro do array `templatesCadastrados` que você passou.
 - **`id`:** só aparece se o item original na sua lista era um objeto com campo `id` (ex.: `{ id: 'func-002', template: [...] }`). Se você passou só o array de números puro, não tem `id` no retorno — use o `index` nesse caso.
 - Itens da lista com template inválido, ou com descriptor de tamanho diferente do extraído da imagem atual, são **ignorados silenciosamente** (não quebram a busca nem entram em `matches`).
@@ -693,3 +697,16 @@ if (resultado.isMatch) {
 
 ## ⚖️ Licença
 Sensive18 é livre e open-source licenciado através da **MIT License**.
+
+
+---
+
+### 10. Liberar memória dos modelos
+
+Os modelos (NSFW, rosto, Whisper, CLIP, toxicidade/tradução) carregam na primeira chamada e ficam em memória. Para devolver essa RAM entre rajadas de uso — ou encerrar o processo limpo — chame:
+
+```javascript
+await moderador.liberarModelos(); // alias: disposeModels()
+```
+
+A próxima chamada recarrega o modelo do zero. Chamadas simultâneas ao mesmo modelo são enfileiradas automaticamente (inferência serial por modelo), então você pode disparar análises em paralelo sem disputar a mesma instância.

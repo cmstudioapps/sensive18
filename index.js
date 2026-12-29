@@ -89,7 +89,7 @@ let currentConfig = {
 // ==========================================
 // CARREGAMENTO DE DICIONÁRIOS (TEXTO OFFLINE)
 // ==========================================
-let dictionarySet = new Set();
+let dictionaryList = [];
 try {
     const enMassiveText = fs.readFileSync(path.join(__dirname, 'dict_en_massive.json'), 'utf8');
     const enExtraText = fs.readFileSync(path.join(__dirname, 'dict_en.txt'), 'utf8');
@@ -103,7 +103,7 @@ try {
     
     leoProfanity.clearList();
     leoProfanity.add(badWords);
-    dictionarySet = new Set(leoProfanity.list());
+    dictionaryList = leoProfanity.list();
 } catch (e) {
     console.error('Sensive18: Aviso - Erro ao carregar dicionários massivos de palavrões:', e.message);
 }
@@ -141,6 +141,13 @@ const getHumanModel = internos.memoizarLoader(async () => {
     await modelo.load();
     return modelo;
 });
+
+// Uma fila serial por modelo compartilhado: inferência simultânea na mesma
+// instância disputa estado interno; enfileirar é o comportamento seguro.
+const filaNsfw = internos.criarFila();
+const filaHuman = internos.criarFila();
+const filaWhisper = internos.criarFila();
+const filaClip = internos.criarFila();
 
 const getTranscriberModel = internos.memoizarLoader(async () => {
     const { pipeline } = getTransformers();
@@ -372,13 +379,11 @@ async function avaliarNoGooglePerspective(texto) {
 }
 
 function analisarTextoOffline(texto) {
-    const isSafe = !leoProfanity.check(texto);
-    const censoredText = leoProfanity.clean(texto);
-    const wordsInText = texto.split(/\b/);
-    const badWordsFound = [];
-    for (const w of wordsInText) if (dictionarySet.has(w.toLowerCase())) badWordsFound.push(w);
-
-    return { isSafe, badWordsFound: [...new Set(badWordsFound)], censoredText, source: 'offline-dictionary' };
+    // Busca normalizada: acento/caixa não são bypass ("cú" == "cu") e frase
+    // do dicionário ("filho da puta") aparece em badWordsFound e é censurada
+    // inteira — antes só palavra solta aparecia.
+    const resultado = internos.analisarDicionario(texto, dictionaryList);
+    return { ...resultado, source: 'offline-dictionary' };
 }
 
 async function analisarTexto(texto, options = {}) {
@@ -454,13 +459,13 @@ async function analisarTextoDeImagem(input) {
 function adicionarPalavraProibida(palavra) {
     if (typeof palavra === 'string') leoProfanity.add(palavra.trim().toLowerCase());
     else if (Array.isArray(palavra)) leoProfanity.add(palavra.map(p => p.trim().toLowerCase()));
-    dictionarySet = new Set(leoProfanity.list());
+    dictionaryList = leoProfanity.list();
 }
 
 function removerPalavraProibida(palavra) {
     if (typeof palavra === 'string') leoProfanity.remove(palavra.trim().toLowerCase());
     else if (Array.isArray(palavra)) leoProfanity.remove(palavra.map(p => p.trim().toLowerCase()));
-    dictionarySet = new Set(leoProfanity.list());
+    dictionaryList = leoProfanity.list();
 }
 
 async function converterParaWav(inputPath) {
@@ -489,8 +494,16 @@ async function converterParaWav(inputPath) {
     }
 }
 
-async function analisarAudio(inputPath) {
+async function analisarAudio(inputPath, options = {}) {
+    options = options || {};
     if (typeof inputPath !== 'string') throw new Error('Entrada deve ser path do arquivo.');
+    if (options.language !== undefined && typeof options.language !== 'string') {
+        throw new Error('options.language deve ser uma string (ex.: "portuguese").');
+    }
+    if (options.maxDurationSeconds !== undefined &&
+        (typeof options.maxDurationSeconds !== 'number' || !Number.isFinite(options.maxDurationSeconds) || options.maxDurationSeconds <= 0)) {
+        throw new Error('options.maxDurationSeconds deve ser um número positivo.');
+    }
     const { wavPath, pastaTemp } = await converterParaWav(inputPath);
     try {
         const buffer = fs.readFileSync(wavPath);
@@ -498,10 +511,21 @@ async function analisarAudio(inputPath) {
         const wav = new WaveFile(buffer);
         wav.toBitDepth('32f'); wav.toSampleRate(16000);
         let audioData = wav.getSamples(); if (Array.isArray(audioData)) audioData = audioData[0];
+        const durationSeconds = audioData.length / 16000;
+        if (options.maxDurationSeconds !== undefined && durationSeconds > options.maxDurationSeconds) {
+            throw new Error(`Áudio de ${Math.round(durationSeconds)}s excede options.maxDurationSeconds (${options.maxDurationSeconds}s).`);
+        }
         const transcriber = await getTranscriberModel();
-        const result = await transcriber(audioData);
+        // chunk/stride: áudio longo é transcrito em janelas em vez de uma
+        // passada única que estoura memória/tempo. language é opt-in: sem
+        // ele o Whisper detecta sozinho, como antes.
+        const result = await filaWhisper(() => transcriber(audioData, {
+            chunk_length_s: 30,
+            stride_length_s: 5,
+            ...(options.language ? { language: options.language } : {})
+        }));
         const analiseTexto = await analisarTexto(result.text.trim());
-        return { isSafe: analiseTexto.isSafe, transcription: result.text.trim(), badWordsFound: analiseTexto.badWordsFound, censoredText: analiseTexto.censoredText, source: analiseTexto.source, ...(analiseTexto.degraded ? { degraded: true, fallbackFrom: analiseTexto.fallbackFrom } : {}) };
+        return { isSafe: analiseTexto.isSafe, transcription: result.text.trim(), durationSeconds: parseFloat(durationSeconds.toFixed(2)), badWordsFound: analiseTexto.badWordsFound, censoredText: analiseTexto.censoredText, source: analiseTexto.source, ...(analiseTexto.degraded ? { degraded: true, fallbackFrom: analiseTexto.fallbackFrom } : {}) };
     } finally {
         try { fs.rmSync(pastaTemp, { recursive: true, force: true }); } catch (e) { /* limpeza nunca mascara o resultado */ }
     }
@@ -518,7 +542,7 @@ async function analisarImagem(input, options = {}) {
     let imageTensor;
     try {
         imageTensor = getTfNode().node.decodeImage(buffer, 3);
-        const predictions = await loadedModel.classify(imageTensor);
+        const predictions = await filaNsfw(() => loadedModel.classify(imageTensor));
         const topCategory = predictions[0].className;
         const explicitScore = (predictions.find(p => p.className === 'Porn')?.probability || 0) + (predictions.find(p => p.className === 'Hentai')?.probability || 0);
         return { isSafe: explicitScore < threshold, explicitScore: parseFloat(explicitScore.toFixed(4)), topCategory, rawPredictions: predictions };
@@ -530,8 +554,8 @@ async function analisarImagem(input, options = {}) {
 // Extrai frames com ffmpeg e devolve os caminhos gerados. Timeout de 120s
 // matando o processo: ffmpeg travado não pode pendurar a chamada para sempre.
 function extrairFramesDoVideo(inputPath, quantidadeFrames, prefixo) {
-    const tempDir = os.tmpdir();
-    const tempPrefix = `${prefixo}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sensive18-frames-'));
+    const tempPrefix = prefixo;
     const timestamps = internos.timestampsDosFrames(quantidadeFrames);
     return new Promise((resolve, reject) => {
         let generatedFiles = [];
@@ -564,8 +588,15 @@ function extrairFramesDoVideo(inputPath, quantidadeFrames, prefixo) {
 }
 
 function apagarFrames(generatedFiles) {
+    const pastas = new Set();
     for (const framePath of generatedFiles) {
+        pastas.add(path.dirname(framePath));
         try { if (fs.existsSync(framePath)) fs.unlinkSync(framePath); } catch (e) { /* limpeza nunca lança */ }
+    }
+    for (const pasta of pastas) {
+        if (path.basename(pasta).startsWith('sensive18-frames-')) {
+            try { fs.rmSync(pasta, { recursive: true, force: true }); } catch (e) { /* idem */ }
+        }
     }
 }
 
@@ -626,13 +657,17 @@ function calculateCosineSimilarity(vecA, vecB) {
 
 async function estimarIdade(input, options = {}) {
     options = options || {};
+    if (options.underAgeCheck !== undefined &&
+        (typeof options.underAgeCheck !== 'number' || !Number.isFinite(options.underAgeCheck) || options.underAgeCheck < 0 || options.underAgeCheck > 150)) {
+        throw new Error('options.underAgeCheck deve ser uma idade entre 0 e 150.');
+    }
     const includeDescriptor = options.includeDescriptor !== false;
     let buffer; try { buffer = await decodificarEntrada(input); } catch(e) { throw new Error(e.message); }
     const loadedHuman = await getHumanModel();
     let imageTensor;
     try {
         imageTensor = getTfNode().node.decodeImage(buffer, 3);
-        const result = await loadedHuman.detect(imageTensor);
+        const result = await filaHuman(() => loadedHuman.detect(imageTensor));
         const faces = (result.face || []).map(f => {
             const rawAge = f.age || 0;
             const faceResult = { age: Math.round(rawAge), gender: f.gender, genderScore: f.genderScore, box: f.box };
@@ -995,6 +1030,7 @@ async function buscarRosto(imagemAtual, templatesCadastrados, options = {}) {
     }
 
     const candidatos = [];
+    let segundaMelhor = null;
     for (let i = 0; i < templatesCadastrados.length; i++) {
         const item = templatesCadastrados[i];
         const validado = validarTemplateCadastrado(item);
@@ -1008,11 +1044,16 @@ async function buscarRosto(imagemAtual, templatesCadastrados, options = {}) {
         }
     }
     candidatos.sort((a, b) => b.similarity - a.similarity);
+    if (candidatos.length > 1) segundaMelhor = candidatos[1].similarity;
 
     return {
         isMatch: candidatos.length > 0,
         bestMatch: candidatos[0] || null,
         matches: candidatos,
+        // Margem entre o melhor e o segundo: margem pequena = identificação
+        // ambígua, mesmo com o melhor acima do threshold. null se só um passou.
+        marginToSecondBest: segundaMelhor === null ? null
+            : parseFloat((candidatos[0].similarity - segundaMelhor).toFixed(4)),
         threshold,
         faceCount: 1,
         reason: candidatos.length > 0 ? 'match' : 'below-threshold',
@@ -1042,7 +1083,7 @@ async function verifyComposeImage(entrada) {
         const image = await RawImage.fromBlob(new Blob([buffer]));
         const labels = ["real photo", "drawing or illustration", "anime or manga", "digital art", "3D render", "AI-generated image"];
 
-        const rawResults = await model(image, labels);
+        const rawResults = await filaClip(() => model(image, labels));
         
         // Mapeia os rótulos do CLIP para chaves camelCase mais limpas
         const keyMap = {
@@ -1088,6 +1129,26 @@ async function verifyComposeImage(entrada) {
 async function verificarImagem(entrada) {
     return await verifyComposeImage(entrada);
 }
+// Libera os modelos carregados (memória) e esquece os caches: a próxima
+// chamada recarrega do zero. Para processo longevo que usa a lib em rajadas
+// e quer devolver a RAM entre elas — ou encerrar limpo.
+async function liberarModelos() {
+    const loaders = [getNsfwModel, getHumanModel, getTranscriberModel, getClipModel];
+    if (obterModeloToxicidadeCache) loaders.push(obterModeloToxicidadeCache);
+    if (obterModeloTraducaoCache) loaders.push(obterModeloTraducaoCache);
+    obterModeloToxicidadeCache = null;
+    obterModeloTraducaoCache = null;
+    for (const loader of loaders) {
+        const promessa = loader.esquecer();
+        if (!promessa) continue;
+        try {
+            const modelo = await promessa;
+            if (modelo && typeof modelo.dispose === 'function') modelo.dispose();
+        } catch (e) { /* modelo que nem carregou não precisa liberar */ }
+    }
+}
+const disposeModels = liberarModelos;
+
 const analisarTextoDeVideo = analisarAudio;
 const analyzeImage = analisarImagem; 
 const analyzeVideo = analisarVideo; 
@@ -1113,5 +1174,6 @@ module.exports = {
     analisarAudio, analyzeAudioText, analisarTextoDeVideo, analyzeVideoText,
     verifyComposeImage, verificarImagem,
     cadastrarRosto, enrollFace, compararRosto, compareFace, verificarRosto, verifyFace,
-    buscarRosto, findFace
+    buscarRosto, findFace,
+    liberarModelos, disposeModels
 };

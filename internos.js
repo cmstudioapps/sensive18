@@ -226,7 +226,7 @@ function extrairScoresPerspective(resposta) {
 // de novo (falha de rede na primeira vez não pode condenar o processo).
 function memoizarLoader(carregar) {
     let promessa = null;
-    return function obter() {
+    function obter() {
         if (!promessa) {
             promessa = Promise.resolve().then(carregar).catch((erro) => {
                 promessa = null;
@@ -234,6 +234,90 @@ function memoizarLoader(carregar) {
             });
         }
         return promessa;
+    }
+    // Para liberarModelos(): esquece a carga atual e devolve a Promise dela
+    // (quem chama decide se dispõe o modelo resolvido).
+    obter.esquecer = () => {
+        const atual = promessa;
+        promessa = null;
+        return atual;
+    };
+    return obter;
+}
+
+// Fila serial por modelo: instância compartilhada (Human/CLIP/Whisper/NSFW)
+// não foi feita para inferência simultânea — chamadas paralelas esperam a vez
+// em vez de disputar o mesmo estado interno. Erro de uma não trava as outras.
+function criarFila() {
+    let cauda = Promise.resolve();
+    return function enfileirar(tarefa) {
+        const execucao = cauda.then(tarefa, tarefa);
+        cauda = execucao.then(() => {}, () => {});
+        return execucao;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Texto offline: busca no dicionário sem depender de acento/caixa
+// ---------------------------------------------------------------------------
+
+// Normaliza para busca (minúsculas, sem diacríticos) mantendo o mapa de
+// índices para o texto original, para censurar no lugar certo.
+function normalizarParaBusca(texto) {
+    let normalizado = '';
+    const mapa = [];
+    for (let i = 0; i < texto.length; i++) {
+        const semAcento = texto[i].normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+        for (const caractere of semAcento) {
+            normalizado += caractere;
+            mapa.push(i);
+        }
+    }
+    return { normalizado, mapa };
+}
+
+function escaparRegex(texto) {
+    return texto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Encontra palavras E frases do dicionário, com ou sem acento no texto
+// ("cú" e "cu" são a mesma entrada). Devolve o que achou (na forma do
+// dicionário) e o texto original com os trechos censurados.
+const cacheDicionarios = new WeakMap();
+function analisarDicionario(texto, listaProibida) {
+    const { normalizado, mapa } = normalizarParaBusca(texto);
+    // Preparar 5 mil entradas a cada chamada seria desperdício: cacheia pela
+    // identidade da lista (quem muda o dicionário passa uma lista nova).
+    let entradas = cacheDicionarios.get(listaProibida);
+    if (!entradas) {
+        entradas = [...new Set(listaProibida.map(e => normalizarParaBusca(String(e)).normalizado.trim()).filter(Boolean))]
+            .sort((a, b) => b.length - a.length); // frase longa antes da palavra solta
+        cacheDicionarios.set(listaProibida, entradas);
+    }
+    const encontradas = [];
+    const intervalos = [];
+    for (const entrada of entradas) {
+        const padrao = new RegExp(`(?<![a-z0-9])${escaparRegex(entrada)}(?![a-z0-9])`, 'g');
+        let achado;
+        while ((achado = padrao.exec(normalizado)) !== null) {
+            const inicio = achado.index;
+            const fim = inicio + entrada.length;
+            if (intervalos.some(([a, b]) => inicio < b && fim > a)) continue;
+            intervalos.push([inicio, fim]);
+            encontradas.push(entrada);
+        }
+    }
+    const caracteres = [...texto];
+    for (const [inicio, fim] of intervalos) {
+        for (let i = inicio; i < fim; i++) {
+            const original = mapa[i];
+            if (caracteres[original] !== ' ') caracteres[original] = '*';
+        }
+    }
+    return {
+        isSafe: encontradas.length === 0,
+        badWordsFound: [...new Set(encontradas)],
+        censoredText: caracteres.join('')
     };
 }
 
@@ -273,6 +357,9 @@ module.exports = {
     montarPayloadPerspective,
     extrairScoresPerspective,
     memoizarLoader,
+    criarFila,
+    normalizarParaBusca,
+    analisarDicionario,
     urlDosModelosHuman,
     comandoInstalarSharp
 };

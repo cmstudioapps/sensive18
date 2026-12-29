@@ -170,3 +170,39 @@ test('teto de entrada local/base64/Buffer', () => {
         /excede o limite/
     );
 });
+
+test('fila serializa inferência e erro não trava as próximas', async () => {
+    const fila = internos.criarFila();
+    const ordem = [];
+    const tarefa = (nome, ms, falhar) => fila(async () => {
+        ordem.push(`inicio-${nome}`);
+        await new Promise(r => setTimeout(r, ms));
+        ordem.push(`fim-${nome}`);
+        if (falhar) throw new Error('falhou');
+        return nome;
+    });
+    const resultados = await Promise.allSettled([tarefa('a', 20, true), tarefa('b', 1, false)]);
+    assert.deepEqual(ordem, ['inicio-a', 'fim-a', 'inicio-b', 'fim-b']);
+    assert.equal(resultados[0].status, 'rejected');
+    assert.equal(resultados[1].value, 'b');
+});
+
+test('dicionário: acento não é bypass e frase é encontrada/censurada', () => {
+    const lista = ['cu', 'filho da puta', 'puta'];
+    const r = internos.analisarDicionario('Vai tomar no seu cú, filho da puta!', lista);
+    assert.equal(r.isSafe, false);
+    assert.deepEqual(r.badWordsFound.sort(), ['cu', 'filho da puta']);
+    assert.equal(r.censoredText, 'Vai tomar no seu **, ***** ** ****!');
+    assert.equal(internos.analisarDicionario('bom dia, tudo bem?', lista).isSafe, true);
+    // palavra dentro de outra não conta
+    assert.equal(internos.analisarDicionario('o documento chegou', lista).isSafe, true);
+});
+
+test('memoizarLoader.esquecer força recarga', async () => {
+    let cargas = 0;
+    const obter = internos.memoizarLoader(async () => ++cargas);
+    assert.equal(await obter(), 1);
+    assert.equal(await obter(), 1);
+    obter.esquecer();
+    assert.equal(await obter(), 2);
+});
