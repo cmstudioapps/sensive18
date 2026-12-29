@@ -33,6 +33,17 @@ const moderador = require('sensive18');
 moderador.config({ threshold: 0.8 });
 ```
 
+Todas as opções de `config()` (valores inválidos lançam erro, não são aceitos em silêncio):
+
+| Opção | Padrão | O que faz |
+|---|---|---|
+| `threshold` | `0.8` | Corte do NSFW de imagem/vídeo (0–1) |
+| `perspectiveApiKey` | `null` | Chave do Google Perspective (depreciado, seção 5) |
+| `perspectiveThreshold` | `0.75` | Corte de toxicidade do Perspective/pipeline local (0–1) |
+| `useLocalToxicity` | `false` | Liga tradução + toxicidade local no texto |
+| `keepModelsInMemory` | `false` | Mantém toxicidade/tradução carregados entre chamadas |
+| `allowPrivateImageUrls` | `false` | Permite link de imagem para rede privada/interna (risco SSRF, veja avisos) |
+
 ⚠️ **O padrão `0.8` é liberal, não rígido.** `isSafe` compara `explicitScore` (que é só `Porn` + `Hentai`, a categoria `Sexy` nunca entra nessa soma) contra o `threshold`. Com o padrão, uma imagem com **70% de probabilidade de ser pornografia** (`explicitScore: 0.70`) é considerada `isSafe: true`, porque `0.70 < 0.8`. Se o seu caso de uso exige um corte mais rígido (ex: redes sociais, upload público), baixe o `threshold` — por exemplo `moderador.config({ threshold: 0.3 })` já bloqueia a partir de 30% de probabilidade combinada de `Porn`+`Hentai`. Teste com imagens reais do seu domínio antes de decidir o número.
 
 ---
@@ -236,7 +247,7 @@ async function validarIdentidadesNoVideo() {
 O Sensive18 possui uma **arquitetura híbrida de moderação de texto**, o que significa que ele roda super rápido de forma offline, mas pode se tornar incrivelmente inteligente se você der uma chave de API para ele.
 
 #### 1. Modo Offline Padrão (Extrema Velocidade)
-Se você não configurar nada, ele rodará offline usando nossos dicionários embarcados com **mais de 4.700 palavras únicas** nativas obscenas em Inglês e Português do Brasil (2.725 do `dict_en_massive.json` + 403 do `dict_en.txt` + 1.995 do `dict_pt.txt`, com sobreposições removidas) em 0 milissegundos. Nenhum download, nenhuma dependência de internet — os três dicionários são arquivos locais que vêm junto com o pacote e são carregados juntos no `require('sensive18')`. A busca ignora acento e caixa (`cú` e `cu` são a mesma entrada) e encontra também **frases** do dicionário (ex.: `filho da puta`), que aparecem inteiras em `badWordsFound` e são censuradas inteiras em `censoredText`.
+Se você não configurar nada, ele rodará offline usando nossos dicionários embarcados com **mais de 4.700 palavras únicas** nativas obscenas em Inglês e Português do Brasil (2.725 do `dict_en_massive.json` + 403 do `dict_en.txt` + 1.995 do `dict_pt.txt`, com sobreposições removidas) em cerca de 1 milissegundo por chamada. Nenhum download, nenhuma dependência de internet — os três dicionários são arquivos locais que vêm junto com o pacote e são carregados juntos no `require('sensive18')`. A busca ignora acento e caixa (`cú` e `cu` são a mesma entrada) e encontra também **frases** do dicionário (ex.: `filho da puta`), que aparecem inteiras em `badWordsFound` e são censuradas inteiras em `censoredText`.
 
 #### 2. Modo IA de Contexto Offline (Pipeline Tradução + Toxicity)
 Se você quer moderar **ameaças reais e ironias**, mas seu servidor **não possui internet** ou sua empresa não permite uso de APIs externas, a Sensive18 possui um motor que roda localmente, baseado em tradução + `@tensorflow-models/toxicity`.
@@ -264,12 +275,12 @@ moderador.config({
 
 #### 📡 O que baixa, o que fica em cache, e o que precisa de internet
 
-A Sensive18 mistura modelos **embarcados no pacote** (zero download, funcionam offline desde o `npm install`) com modelos que **baixam sob demanda na primeira vez que a função correspondente é chamada**. É importante saber qual é qual antes de rodar em produção sem internet:
+A Sensive18 mistura modelos que **vêm nas dependências instaladas** (zero download, funcionam offline desde o `npm install`) com modelos que **baixam sob demanda na primeira vez que a função correspondente é chamada**. É importante saber qual é qual antes de rodar em produção sem internet:
 
 | Recurso | Função(ões) | Baixa algo? | Tamanho aprox. | Onde fica o cache |
 |---|---|---|---|---|
 | NSFW (imagem/vídeo) | `analisarImagem`, `analisarVideo` | **Não.** Modelo MobileNetV2 do NSFWJS já vem dentro do pacote `nsfwjs`. | — | `node_modules/nsfwjs` (instalado via npm, não baixado em runtime) |
-| Rosto/idade/reconhecimento facial | `estimarIdade`, `estimarIdadeVideo`, `cadastrarRosto`, `compararRosto` | **Não.** Modelos do `@vladmandic/human` já vêm dentro do pacote. | — | `node_modules/@vladmandic/human/models` |
+| Rosto/idade/reconhecimento facial | `estimarIdade`, `estimarIdadeVideo`, `cadastrarRosto`, `compararRosto`, `buscarRosto` | **Não.** Modelos do `@vladmandic/human` já vêm dentro do pacote. | — | `node_modules/@vladmandic/human/models` |
 | Transcrição de áudio | `analisarAudio` (e os aliases `analyzeAudioText`/`analyzeVideoText`) | **Sim**, na 1ª chamada. Baixa o Whisper-tiny do Hugging Face. | ~75MB | `node_modules/@xenova/transformers/.cache/` |
 | Natureza da imagem (CLIP) | `verificarImagem`/`verifyComposeImage`, e internamente `compararRosto`/`cadastrarRosto` (checagem "foto real") | **Sim**, na 1ª chamada de qualquer uma dessas funções — elas compartilham o mesmo modelo CLIP. | ~150MB (variante quantizada, que é a usada por padrão) | `node_modules/@xenova/transformers/.cache/` |
 | Tradutor (`useLocalToxicity`) | `analisarTexto`/`analyzeText` com `useLocalToxicity: true` | **Sim**, na 1ª chamada. Baixa o modelo `Xenova/opus-mt-ROMANCE-en` (tradução multi-idiomas românicos → inglês, cobre `pt`/`pt_BR`) do Hugging Face. | ~115MB (variante quantizada, usada por padrão) | `node_modules/@xenova/transformers/.cache/` |
@@ -282,7 +293,8 @@ Resumindo: **a primeira chamada de Whisper, CLIP ou do tradutor local precisa de
 *(Nota: A partir da versão 1.5, a função analisarTexto passa a ser assíncrona)*
 ```javascript
 async function moderarChat(mensagemUsuario) {
-    // Se a API Key não foi passada, ou se a internet cair, ele roda offline silenciosamente!
+    // Sem API Key roda offline. Se a chave estiver configurada e a chamada
+    // falhar, cai pro offline com degraded: true no retorno (não é silencioso).
     const analise = await moderador.analisarTexto(mensagemUsuario);
     // Alias: moderador.analyzeText()
 
@@ -400,6 +412,7 @@ async function checarNaturezaDaImagem(fotoPath) {
 {
   "success": true,
   "type": "realPhoto",
+  "relativeScore": 0.8942,
   "confidence": 0.8942,
   "results": {
     "realPhoto": 0.8942,
@@ -412,6 +425,8 @@ async function checarNaturezaDaImagem(fotoPath) {
   "description": "A imagem foi classificada como realPhoto com 89.42% de similaridade."
 }
 ```
+
+`relativeScore` (e `confidence`, o mesmo número mantido por compatibilidade) é a fatia do softmax entre os 6 rótulos — **não** é probabilidade calibrada de a imagem ser aquilo. Use para comparar rótulos entre si, não como certeza.
 
 ---
 
@@ -684,8 +699,22 @@ if (resultado.isMatch) {
 ---
 
 1. **Anti Memory-Leaks (Vazamento de Memória):** Diferente de implementações ingênuas de IA no Node.js, a biblioteca limpa religiosamente os tensores decodificados do C++ (`imageTensor.dispose()`) após cada processamento.
-2. **Processamento local:** NSFW, estimativa de idade e reconhecimento facial rodam com modelos **já embarcados no pacote** (zero download). Whisper, CLIP e o tradutor local baixam seus pesos uma vez (na primeira chamada de cada recurso) e depois rodam offline a partir do cache em disco. Em nenhum desses casos a Sensive18 envia arquivos de áudio/imagem dos seus usuários para fora. **Exceções:** o modo de toxicidade local rebaixa seu modelo a cada chamada (a menos que você use `keepModelsInMemory: true`), e o modo Perspective API envia o texto analisado para o Google a cada chamada, por design. Veja a tabela completa na seção 5.
+2. **Processamento local:** NSFW, estimativa de idade e reconhecimento facial rodam com modelos que vêm nas **dependências instaladas** (zero download na primeira chamada). Whisper, CLIP e o tradutor local baixam seus pesos uma vez (na primeira chamada de cada recurso) e depois rodam offline a partir do cache em disco. Em nenhum desses casos a Sensive18 envia arquivos de áudio/imagem dos seus usuários para fora. **Exceções:** o modo de toxicidade local rebaixa seu modelo a cada chamada (a menos que você use `keepModelsInMemory: true`), e o modo Perspective API envia o texto analisado para o Google a cada chamada, por design. Veja a tabela completa na seção 5.
 3. **FFMPEG Inteligente e Estático:** A análise de vídeos e áudios não falha caso o servidor do usuário não tenha ffmpeg instalado no Ubuntu/Windows. A Sensive18 embala seu próprio executável (`ffmpeg-static`), garantindo extração de WAV em segundos.
+
+---
+
+### 9. Liberar memória dos modelos
+
+Os modelos (NSFW, rosto, Whisper, CLIP, toxicidade/tradução) carregam na primeira chamada e ficam em memória. Para devolver essa RAM entre rajadas de uso — ou encerrar o processo limpo — chame:
+
+```javascript
+await moderador.liberarModelos(); // alias: disposeModels()
+```
+
+A próxima chamada recarrega o modelo do zero. Chamadas simultâneas ao mesmo modelo são enfileiradas automaticamente (inferência serial por modelo), então você pode disparar análises em paralelo sem disputar a mesma instância.
+
+---
 
 ## ⚠️ Electron e módulos nativos (tfjs-node)
 
@@ -699,14 +728,3 @@ if (resultado.isMatch) {
 Sensive18 é livre e open-source licenciado através da **MIT License**.
 
 
----
-
-### 10. Liberar memória dos modelos
-
-Os modelos (NSFW, rosto, Whisper, CLIP, toxicidade/tradução) carregam na primeira chamada e ficam em memória. Para devolver essa RAM entre rajadas de uso — ou encerrar o processo limpo — chame:
-
-```javascript
-await moderador.liberarModelos(); // alias: disposeModels()
-```
-
-A próxima chamada recarrega o modelo do zero. Chamadas simultâneas ao mesmo modelo são enfileiradas automaticamente (inferência serial por modelo), então você pode disparar análises em paralelo sem disputar a mesma instância.

@@ -288,15 +288,19 @@ function analisarDicionario(texto, listaProibida) {
     const { normalizado, mapa } = normalizarParaBusca(texto);
     // Preparar 5 mil entradas a cada chamada seria desperdício: cacheia pela
     // identidade da lista (quem muda o dicionário passa uma lista nova).
-    let entradas = cacheDicionarios.get(listaProibida);
-    if (!entradas) {
-        entradas = [...new Set(listaProibida.map(e => normalizarParaBusca(String(e)).normalizado.trim()).filter(Boolean))]
-            .sort((a, b) => b.length - a.length); // frase longa antes da palavra solta
-        cacheDicionarios.set(listaProibida, entradas);
+    let preparadas = cacheDicionarios.get(listaProibida);
+    if (!preparadas) {
+        const unicas = [...new Set(listaProibida.map(e => normalizarParaBusca(String(e)).normalizado.trim()).filter(Boolean))];
+        preparadas = {
+            palavras: new Set(unicas.filter(e => !e.includes(' '))),
+            frases: unicas.filter(e => e.includes(' ')).sort((a, b) => b.length - a.length)
+        };
+        cacheDicionarios.set(listaProibida, preparadas);
     }
     const encontradas = [];
     const intervalos = [];
-    for (const entrada of entradas) {
+    // Frases primeiro (longa antes da palavra solta que ela contém)
+    for (const entrada of preparadas.frases) {
         const padrao = new RegExp(`(?<![a-z0-9])${escaparRegex(entrada)}(?![a-z0-9])`, 'g');
         let achado;
         while ((achado = padrao.exec(normalizado)) !== null) {
@@ -306,6 +310,18 @@ function analisarDicionario(texto, listaProibida) {
             intervalos.push([inicio, fim]);
             encontradas.push(entrada);
         }
+    }
+    // Palavras soltas por token, sem regex por entrada (5 mil regex por
+    // chamada custava ~8ms; token + Set é ordens de magnitude mais barato)
+    const tokenRegex = /[a-z0-9]+/g;
+    let token;
+    while ((token = tokenRegex.exec(normalizado)) !== null) {
+        if (!preparadas.palavras.has(token[0])) continue;
+        const inicio = token.index;
+        const fim = inicio + token[0].length;
+        if (intervalos.some(([a, b]) => inicio < b && fim > a)) continue;
+        intervalos.push([inicio, fim]);
+        encontradas.push(token[0]);
     }
     const caracteres = [...texto];
     for (const [inicio, fim] of intervalos) {
