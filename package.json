@@ -50,5 +50,16 @@
       "@tensorflow/tfjs-converter": "4.22.0",
       "@tensorflow/tfjs-core": "4.22.0"
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cmstudioapps/sensive18.git"
+  },
+  "homepage": "https://github.com/cmstudioapps/sensive18#readme",
+  "bugs": {
+    "url": "https://github.com/cmstudioapps/sensive18/issues"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }

@@ -2,15 +2,34 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const https = require('https');
-const nsfwjs = require('nsfwjs');
-const ffmpeg = require('fluent-ffmpeg');
-const ffmpegStatic = require('ffmpeg-static');
 const leoProfanity = require('leo-profanity');
-const Tesseract = require('tesseract.js');
-const { WaveFile } = require('wavefile');
 const internos = require('./internos');
 
-ffmpeg.setFfmpegPath(ffmpegStatic);
+// Dependências de mídia são lazy: quem só usa texto/dicionário não pode ter o
+// require('sensive18') derrubado por um binário de ffmpeg/OCR/NSFW quebrado.
+let nsfwjsCache = null;
+function getNsfwjs() {
+    if (!nsfwjsCache) nsfwjsCache = require('nsfwjs');
+    return nsfwjsCache;
+}
+let ffmpegCache = null;
+function getFfmpeg() {
+    if (!ffmpegCache) {
+        ffmpegCache = require('fluent-ffmpeg');
+        ffmpegCache.setFfmpegPath(require('ffmpeg-static'));
+    }
+    return ffmpegCache;
+}
+let tesseractCache = null;
+function getTesseract() {
+    if (!tesseractCache) tesseractCache = require('tesseract.js');
+    return tesseractCache;
+}
+let waveFileCache = null;
+function getWaveFile() {
+    if (!waveFileCache) waveFileCache = require('wavefile').WaveFile;
+    return waveFileCache;
+}
 
 let transformersCore = null;
 function getTransformers() {
@@ -96,7 +115,7 @@ try {
 // simultâneas na estreia compartilham uma carga só, e falha permite retry.
 const getNsfwModel = internos.memoizarLoader(async () => {
     getTfNode(); // backend nativo registrado antes do warmup do modelo
-    return nsfwjs.load();
+    return getNsfwjs().load();
 });
 
 const getHumanModel = internos.memoizarLoader(async () => {
@@ -129,11 +148,27 @@ const getTranscriberModel = internos.memoizarLoader(async () => {
 });
 
 function config(options = {}) {
-    if (options.threshold !== undefined) currentConfig.threshold = options.threshold;
-    if (options.perspectiveApiKey !== undefined) currentConfig.perspectiveApiKey = options.perspectiveApiKey;
-    if (options.perspectiveThreshold !== undefined) currentConfig.perspectiveThreshold = options.perspectiveThreshold;
-    if (options.useLocalToxicity !== undefined) currentConfig.useLocalToxicity = options.useLocalToxicity;
-    if (options.keepModelsInMemory !== undefined) currentConfig.keepModelsInMemory = options.keepModelsInMemory;
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+        throw new Error('config espera um objeto de opções.');
+    }
+    const validarLimiar = (nome, valor) => {
+        if (typeof valor !== 'number' || !Number.isFinite(valor) || valor < 0 || valor > 1) {
+            throw new Error(`config.${nome} deve ser um número finito entre 0 e 1.`);
+        }
+    };
+    const validarBooleano = (nome, valor) => {
+        if (typeof valor !== 'boolean') throw new Error(`config.${nome} deve ser true ou false.`);
+    };
+    if (options.threshold !== undefined) { validarLimiar('threshold', options.threshold); currentConfig.threshold = options.threshold; }
+    if (options.perspectiveApiKey !== undefined) {
+        if (options.perspectiveApiKey !== null && typeof options.perspectiveApiKey !== 'string') {
+            throw new Error('config.perspectiveApiKey deve ser uma string ou null.');
+        }
+        currentConfig.perspectiveApiKey = options.perspectiveApiKey;
+    }
+    if (options.perspectiveThreshold !== undefined) { validarLimiar('perspectiveThreshold', options.perspectiveThreshold); currentConfig.perspectiveThreshold = options.perspectiveThreshold; }
+    if (options.useLocalToxicity !== undefined) { validarBooleano('useLocalToxicity', options.useLocalToxicity); currentConfig.useLocalToxicity = options.useLocalToxicity; }
+    if (options.keepModelsInMemory !== undefined) { validarBooleano('keepModelsInMemory', options.keepModelsInMemory); currentConfig.keepModelsInMemory = options.keepModelsInMemory; }
     if (options.allowPrivateImageUrls !== undefined) {
         if (typeof options.allowPrivateImageUrls !== 'boolean') {
             throw new Error('config.allowPrivateImageUrls deve ser true ou false.');
@@ -175,6 +210,19 @@ async function baixarImagemDeLink(urlBruta) {
         return internos.lerCorpoLimitado(resposta, internos.TAMANHO_MAXIMO_DOWNLOAD_IMAGEM);
     }
     throw new Error('O link da imagem redireciona vezes demais.');
+}
+
+// Vídeo/áudio são caminho local por contrato. Sem esta checagem, o ffmpeg
+// aceitaria URL e protocolos (http, file, concat...) vindos na string —
+// SSRF/leitura arbitrária pela porta dos fundos.
+function validarCaminhoLocalMidia(caminho) {
+    if (typeof caminho !== 'string' || !caminho) throw new Error('Entrada deve ser caminho local do arquivo.');
+    if (internos.ehCaminhoUNC(caminho) || /^[a-z][a-z0-9+.-]*:/i.test(caminho.replace(/^[a-z]:[\\/]/i, ''))) {
+        throw new Error('Entrada deve ser caminho local do arquivo, não URL nem caminho de rede.');
+    }
+    const stat = fs.statSync(caminho);
+    if (!stat.isFile()) throw new Error('O caminho informado não é um arquivo regular.');
+    return caminho;
 }
 
 function lerArquivoLocal(caminho) {
@@ -334,6 +382,7 @@ function analisarTextoOffline(texto) {
 }
 
 async function analisarTexto(texto, options = {}) {
+    options = options || {};
     if (typeof texto !== 'string') throw new Error('A entrada para análise de texto deve ser uma String.');
 
     // Se o Perspective estava configurado e falhou, o resultado vem de um
@@ -396,7 +445,7 @@ async function analisarTexto(texto, options = {}) {
 async function analisarTextoDeImagem(input) {
     let buffer; try { buffer = await decodificarEntrada(input); } catch(e) { throw new Error(e.message); }
     try {
-        const { data: { text } } = await Tesseract.recognize(buffer, 'eng+por');
+        const { data: { text } } = await getTesseract().recognize(buffer, 'eng+por');
         const analiseTexto = await analisarTexto(text.trim());
         return { isSafe: analiseTexto.isSafe, badWordsFound: analiseTexto.badWordsFound, extractedText: text.trim(), censoredText: analiseTexto.censoredText, source: analiseTexto.source, ...(analiseTexto.degraded ? { degraded: true, fallbackFrom: analiseTexto.fallbackFrom } : {}) };
     } catch (error) { throw new Error(`Falha no OCR: ${error.message}`); }
@@ -415,19 +464,37 @@ function removerPalavraProibida(palavra) {
 }
 
 async function converterParaWav(inputPath) {
-    return new Promise((resolve, reject) => {
-        const tempWavPath = path.join(os.tmpdir(), `sensive18_audio_${Date.now()}.wav`);
-        ffmpeg(inputPath).toFormat('wav').audioChannels(1).audioFrequency(16000)
-            .on('end', () => resolve(tempWavPath))
-            .on('error', (err) => reject(new Error('Erro FFmpeg: ' + err.message))).save(tempWavPath);
-    });
+    validarCaminhoLocalMidia(inputPath);
+    const pastaTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'sensive18-audio-'));
+    const tempWavPath = path.join(pastaTemp, 'audio.wav');
+    try {
+        await new Promise((resolve, reject) => {
+            let encerrado = false;
+            const comando = getFfmpeg()(inputPath);
+            const temporizador = setTimeout(() => {
+                if (encerrado) return;
+                encerrado = true;
+                try { comando.kill('SIGKILL'); } catch (e) { /* já morreu */ }
+                reject(new Error('Erro FFmpeg: timeout de 120s ao converter o áudio.'));
+            }, 120000);
+            comando.toFormat('wav').audioChannels(1).audioFrequency(16000)
+                .on('end', () => { if (!encerrado) { encerrado = true; clearTimeout(temporizador); resolve(); } })
+                .on('error', (err) => { if (!encerrado) { encerrado = true; clearTimeout(temporizador); reject(new Error('Erro FFmpeg: ' + err.message)); } })
+                .save(tempWavPath);
+        });
+        return { wavPath: tempWavPath, pastaTemp };
+    } catch (erro) {
+        try { fs.rmSync(pastaTemp, { recursive: true, force: true }); } catch (e) { /* limpeza nunca lança */ }
+        throw erro;
+    }
 }
 
 async function analisarAudio(inputPath) {
     if (typeof inputPath !== 'string') throw new Error('Entrada deve ser path do arquivo.');
-    const wavPath = await converterParaWav(inputPath);
+    const { wavPath, pastaTemp } = await converterParaWav(inputPath);
     try {
         const buffer = fs.readFileSync(wavPath);
+        const WaveFile = getWaveFile();
         const wav = new WaveFile(buffer);
         wav.toBitDepth('32f'); wav.toSampleRate(16000);
         let audioData = wav.getSamples(); if (Array.isArray(audioData)) audioData = audioData[0];
@@ -436,11 +503,12 @@ async function analisarAudio(inputPath) {
         const analiseTexto = await analisarTexto(result.text.trim());
         return { isSafe: analiseTexto.isSafe, transcription: result.text.trim(), badWordsFound: analiseTexto.badWordsFound, censoredText: analiseTexto.censoredText, source: analiseTexto.source, ...(analiseTexto.degraded ? { degraded: true, fallbackFrom: analiseTexto.fallbackFrom } : {}) };
     } finally {
-        if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+        try { fs.rmSync(pastaTemp, { recursive: true, force: true }); } catch (e) { /* limpeza nunca mascara o resultado */ }
     }
 }
 
 async function analisarImagem(input, options = {}) {
+    options = options || {};
     const threshold = options.threshold !== undefined ? options.threshold : currentConfig.threshold;
     if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
         throw new Error('options.threshold deve ser um número finito entre 0 e 1.');
@@ -468,7 +536,7 @@ function extrairFramesDoVideo(inputPath, quantidadeFrames, prefixo) {
     return new Promise((resolve, reject) => {
         let generatedFiles = [];
         let encerrado = false;
-        const comando = ffmpeg(inputPath);
+        const comando = getFfmpeg()(inputPath);
         const temporizador = setTimeout(() => {
             if (encerrado) return;
             encerrado = true;
@@ -502,8 +570,9 @@ function apagarFrames(generatedFiles) {
 }
 
 async function analisarVideo(inputPath, options = {}) {
-    if (typeof inputPath !== 'string') throw new Error('Input deve ser caminho local.');
-    const framesToExtract = internos.validarFrames(options.frames);
+    options = options || {};
+    validarCaminhoLocalMidia(inputPath);
+    const framesToExtract = internos.validarFrames((options || {}).frames);
     const generatedFiles = await extrairFramesDoVideo(inputPath, framesToExtract, 'sensive18_vid');
     try {
         let worstAnalysis = null;
@@ -556,6 +625,7 @@ function calculateCosineSimilarity(vecA, vecB) {
 }
 
 async function estimarIdade(input, options = {}) {
+    options = options || {};
     const includeDescriptor = options.includeDescriptor !== false;
     let buffer; try { buffer = await decodificarEntrada(input); } catch(e) { throw new Error(e.message); }
     const loadedHuman = await getHumanModel();
@@ -578,8 +648,9 @@ async function estimarIdade(input, options = {}) {
 }
 
 async function estimarIdadeVideo(inputPath, options = {}) {
-    if (typeof inputPath !== 'string') throw new Error('Path inválido.');
-    const framesToExtract = internos.validarFrames(options.frames);
+    options = options || {};
+    validarCaminhoLocalMidia(inputPath);
+    const framesToExtract = internos.validarFrames((options || {}).frames);
     const generatedFiles = await extrairFramesDoVideo(inputPath, framesToExtract, 'sensive18_vidface');
     try {
         let allFaces = []; let uniquePeople = []; let framesAnalisados = 0;
@@ -635,8 +706,9 @@ function validarTemplateCadastrado(valor) {
         else if (Array.isArray(valor.descriptor)) vetor = valor.descriptor;
         if (valor.templateVersion !== undefined && valor.templateVersion !== 1) return { ok: false };
     }
-    if (!Array.isArray(vetor) || vetor.length === 0) return { ok: false };
+    if (!Array.isArray(vetor) || vetor.length === 0 || vetor.length > 10000) return { ok: false };
     if (!vetor.every(v => typeof v === 'number' && Number.isFinite(v))) return { ok: false };
+    if (vetor.every(v => v === 0)) return { ok: false }; // vetor nulo não identifica ninguém
     return { ok: true, vetor };
 }
 
@@ -741,6 +813,7 @@ async function extrairDescriptorUnico(input, options = {}) {
  *          realPhotoScore }.
  */
 async function cadastrarRosto(input, options = {}) {
+    options = options || {};
     let imagens;
     if (Array.isArray(input)) {
         for (const item of input) {
@@ -777,7 +850,14 @@ async function cadastrarRosto(input, options = {}) {
         if (d.length !== tamanho) return { success: false, reason: 'descriptor-size-mismatch' };
     }
 
-    const template = normalizarVetor(calcularMediaDescritores(descritores));
+    const media = calcularMediaDescritores(descritores);
+    // Fotos de pessoas diferentes (ou descriptors opostos) se cancelam na
+    // média e geram um template inútil que "combina" com qualquer um.
+    const normaMedia = Math.sqrt(media.reduce((soma, v) => soma + v * v, 0));
+    if (!Number.isFinite(normaMedia) || normaMedia < 1e-6) {
+        return { success: false, reason: 'descriptor-degenerate' };
+    }
+    const template = normalizarVetor(media);
 
     return { success: true, template, templateVersion: 1, descriptorSize: template.length, samples: imagens.length };
 }
@@ -811,6 +891,7 @@ async function cadastrarRosto(input, options = {}) {
  *          realPhotoScore }.
  */
 async function compararRosto(imagemAtual, imagemOuTemplateCadastrado, options = {}) {
+    options = options || {};
     const threshold = options.threshold !== undefined ? options.threshold : 0.65;
     if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
         throw new Error('options.threshold deve ser um número finito entre 0 e 1.');
@@ -893,6 +974,7 @@ async function compararRosto(imagemAtual, imagemOuTemplateCadastrado, options = 
  *          ou `null` se nenhum bateu.
  */
 async function buscarRosto(imagemAtual, templatesCadastrados, options = {}) {
+    options = options || {};
     const threshold = options.threshold !== undefined ? options.threshold : 0.65;
     if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
         throw new Error('options.threshold deve ser um número finito entre 0 e 1.');
@@ -985,6 +1067,10 @@ async function verifyComposeImage(entrada) {
         return {
             success: true,
             type: topType,
+            // relativeScore: fatia do softmax entre os 6 rótulos, NÃO é
+            // probabilidade calibrada de a imagem ser aquilo. confidence é
+            // o mesmo número, mantido por compatibilidade.
+            relativeScore: topScore,
             confidence: topScore,
             results: results,
             description: `A imagem foi classificada como ${topType} com ${(topScore * 100).toFixed(2)}% de similaridade.`
