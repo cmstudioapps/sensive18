@@ -571,6 +571,98 @@ Em falha: `{ "success": false, "reason": "...", "faceCount": 0, "failedSample": 
 
 Os mesmos `reason`s de falha (exceto `invalid-template`, `below-threshold` e `match`) também aparecem em `cadastrarRosto`.
 
+#### Busca 1:N — "quem é essa pessoa?" (`buscarRosto`)
+
+`compararRosto` é 1:1: você já sabe contra qual template comparar. Pra identificar uma pessoa **dentre vários templates cadastrados**, sem saber de antemão a quem o rosto pertence (ex.: checagem de presença por biometria), use `buscarRosto`:
+
+```javascript
+const moderador = require('sensive18');
+
+async function baterPonto(fotoDaCamera) {
+    // Cada item pode ser só o template (array de números), ou um objeto com um `id` seu
+    // pra identificar depois quem bateu — o id só é devolvido se você mandar ele.
+    const cadastrados = [
+        { id: 'func-001', template: templateFuncionario1 },
+        { id: 'func-002', template: templateFuncionario2 },
+        // ...
+    ];
+
+    const resultado = await moderador.buscarRosto(fotoDaCamera, cadastrados);
+    // Alias: findFace
+
+    if (!resultado.isMatch) {
+        return 'Ninguém reconhecido entre os cadastrados.';
+    }
+    return `Reconhecido: ${resultado.bestMatch.id} (similaridade ${resultado.bestMatch.similarity})`;
+}
+```
+
+`buscarRosto` extrai o descriptor da imagem atual **uma única vez** e compara contra todos os templates da lista — não reprocessa a imagem a cada comparação, e você não precisa reimplementar a matemática de similaridade.
+
+##### O que essa função retorna?
+
+```json
+{
+  "isMatch": true,
+  "bestMatch": { "index": 1, "similarity": 0.8912, "id": "func-002" },
+  "matches": [
+    { "index": 1, "similarity": 0.8912, "id": "func-002" }
+  ],
+  "threshold": 0.65,
+  "faceCount": 1,
+  "reason": "match",
+  "imageType": null,
+  "realPhotoScore": 0
+}
+```
+
+- **`matches` (Array):** todos os candidatos da lista que bateram o `threshold`, ordenados do mais parecido pro menos parecido. Pode ter mais de um item — na prática, dois templates diferentes raramente cruzam o mesmo threshold alto com a mesma foto, mas se acontecer, trate como ambíguo (ex.: pedir confirmação manual) em vez de confiar cegamente no primeiro.
+- **`bestMatch`:** `matches[0]`, ou `null` se ninguém bateu.
+- **`index`:** a posição do item dentro do array `templatesCadastrados` que você passou.
+- **`id`:** só aparece se o item original na sua lista era um objeto com campo `id` (ex.: `{ id: 'func-002', template: [...] }`). Se você passou só o array de números puro, não tem `id` no retorno — use o `index` nesse caso.
+- Itens da lista com template inválido, ou com descriptor de tamanho diferente do extraído da imagem atual, são **ignorados silenciosamente** (não quebram a busca nem entram em `matches`).
+- **`options`:** aceita `threshold` (padrão `0.65`, igual `compararRosto`), e `requireRealPhoto`/`realPhotoThreshold` (mesmas regras de `compararRosto`, aplicadas só na imagem atual — os templates da lista já são só números, não tem imagem pra checar natureza).
+- Em falha na imagem atual (nenhum rosto, mais de um rosto, falha na checagem de foto real etc.), `reason`/`faceCount`/`imageType`/`realPhotoScore` seguem os mesmos valores de `compararRosto`, e `matches` vem vazio.
+
+##### Como saber a quem pertence o template que bateu: `id` vs `index`
+
+`buscarRosto` devolve **qual posição da lista** bateu — não devolve automaticamente "quem é a pessoa", porque a lib não sabe nada sobre o seu banco de dados. Tem duas formas de ligar o resultado de volta à pessoa certa:
+
+**Opção 1 — passando `id` (recomendado):** envolva cada template num objeto com um identificador seu (o ID do usuário no seu banco, por exemplo). A função devolve esse mesmo `id` de volta, então você nem precisa pensar em posição:
+
+```javascript
+// Veio do seu banco, ex: SELECT id, template FROM usuarios
+const cadastrados = [
+    { id: 'func-001', template: templateDoJoao },
+    { id: 'func-002', template: templateDaMaria },
+    { id: 'func-003', template: templateDoPedro },
+];
+
+const resultado = await moderador.buscarRosto(fotoDaCamera, cadastrados);
+
+if (resultado.isMatch) {
+    console.log('Reconhecido:', resultado.bestMatch.id); // ex: 'func-002' -> Maria
+}
+```
+
+**Opção 2 — sem `id`, usando `index`:** se você passar só os arrays de números crus (sem envolver em `{ id, template }`), não existe `id` pra devolver — use o `index` (a posição, começando em `0`, dentro do array que você mandou) pra saber qual item bateu:
+
+```javascript
+const templates = [templateDoJoao, templateDaMaria, templateDoPedro];
+// templates[0] = João, templates[1] = Maria, templates[2] = Pedro
+
+const resultado = await moderador.buscarRosto(fotoDaCamera, templates);
+
+if (resultado.isMatch) {
+    const posicao = resultado.bestMatch.index; // ex: 1
+    console.log('Era o item', posicao, '-> neste caso, a Maria');
+}
+```
+
+⚠️ Com a Opção 2, **você precisa manter sua própria lista paralela** (nomes, IDs do banco etc.) na mesma ordem em que montou `templates` — se essa ordem mudar entre o momento em que você monta a lista e o momento em que lê o `index` do resultado, a resposta vai apontar pra pessoa errada. É por isso que a Opção 1 (`id`) é a forma recomendada: o identificador viaja junto com o template, não depende de manter duas listas sincronizadas.
+
+⚠️ Pra muitos templates cadastrados (centenas/milhares), `buscarRosto` compara um por um em memória — não é uma busca vetorial otimizada. Para esse volume, considere um banco com suporte a busca por similaridade de vetores.
+
 #### ⚠️ Avisos obrigatórios
 
 - **Isto não é prova de vida.** Mesmo com `requireRealPhoto: true` ligado, a checagem de natureza reprova desenho e anime, mas uma **foto real de uma foto impressa ou de uma tela continua sendo "foto real"** para o classificador e pode enganar a verificação. Isto não é equivalente ao face unlock de um celular moderno, que usa sensores de profundidade. **Sem `requireRealPhoto: true` (o padrão), nem desenho/anime/IA são barrados** — veja a seção 8.

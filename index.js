@@ -708,6 +708,79 @@ async function compararRosto(imagemAtual, imagemOuTemplateCadastrado, options = 
     };
 }
 
+/**
+ * Busca, dentre uma lista de templates já cadastrados, qual(is) corresponde(m) ao rosto da
+ * imagem atual (comparação 1:N) — útil para identificar "quem é essa pessoa" sem saber de
+ * antemão a quem o rosto pertence (ex.: checagem de presença por biometria). Processa a
+ * imagem atual uma única vez e compara o descriptor extraído contra cada template da lista,
+ * usando a mesma similaridade de cosseno e as mesmas regras do compararRosto.
+ *
+ * @param {string|Buffer} imagemAtual - A foto de agora (mesmos formatos de compararRosto).
+ * @param {Array<Array<number>|Object>} templatesCadastrados - Lista de templates. Cada item
+ *        pode ser o array de números puro, ou um objeto com `template`/`descriptor` (o que
+ *        cadastrarRosto devolve). Para identificar depois qual bateu, inclua um campo extra
+ *        `id` no objeto (ex.: `{ id: usuarioId, template: [...] }`) — ele volta no resultado.
+ *        Itens inválidos (template malformado, templateVersion incompatível, tamanho de
+ *        descriptor diferente do da imagem atual) são ignorados silenciosamente.
+ * @param {Object} [options]
+ * @param {number} [options.threshold=0.65] - Similaridade mínima para considerar um match.
+ * @param {boolean} [options.requireRealPhoto=false] - Mesma regra de compararRosto, aplicada
+ *        só à imagem atual (os templates da lista já são só números, não tem imagem pra checar).
+ * @param {number} [options.realPhotoThreshold=0.5] - Mesma regra de compararRosto.
+ * @returns {Promise<Object>} { isMatch, bestMatch, matches, threshold, faceCount, reason,
+ *          imageType, realPhotoScore }. `matches` é a lista de candidatos que bateram o
+ *          threshold, ordenada da maior pra menor similaridade — cada item é
+ *          { id, index, similarity }, onde `index` é a posição em templatesCadastrados e
+ *          `id` só aparece se o item original tinha esse campo. `bestMatch` é `matches[0]`
+ *          ou `null` se nenhum bateu.
+ */
+async function buscarRosto(imagemAtual, templatesCadastrados, options = {}) {
+    const threshold = options.threshold !== undefined ? options.threshold : 0.65;
+    if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+        throw new Error('options.threshold deve ser um número finito entre 0 e 1.');
+    }
+    if (ehTemplateComoPrimeiroParametro(imagemAtual)) {
+        throw new Error('O primeiro parâmetro de buscarRosto (imagem atual) precisa ser uma imagem de verdade (link, Base64, caminho ou Buffer) — nunca um template cadastrado.');
+    }
+    if (!Array.isArray(templatesCadastrados)) {
+        throw new Error('templatesCadastrados precisa ser um array de templates.');
+    }
+
+    const atual = await extrairDescriptorUnico(imagemAtual, options);
+    if (!atual.ok) {
+        return {
+            isMatch: false, bestMatch: null, matches: [], threshold, faceCount: atual.faceCount,
+            reason: atual.reason, imageType: atual.imageType, realPhotoScore: atual.realPhotoScore
+        };
+    }
+
+    const candidatos = [];
+    for (let i = 0; i < templatesCadastrados.length; i++) {
+        const item = templatesCadastrados[i];
+        const validado = validarTemplateCadastrado(item);
+        if (!validado.ok || validado.vetor.length !== atual.descriptor.length) continue;
+
+        const similarity = parseFloat(calculateCosineSimilarity(atual.descriptor, validado.vetor).toFixed(4));
+        if (similarity >= threshold) {
+            const candidato = { index: i, similarity };
+            if (item && typeof item === 'object' && !Array.isArray(item) && item.id !== undefined) candidato.id = item.id;
+            candidatos.push(candidato);
+        }
+    }
+    candidatos.sort((a, b) => b.similarity - a.similarity);
+
+    return {
+        isMatch: candidatos.length > 0,
+        bestMatch: candidatos[0] || null,
+        matches: candidatos,
+        threshold,
+        faceCount: 1,
+        reason: candidatos.length > 0 ? 'match' : 'below-threshold',
+        imageType: atual.imageType,
+        realPhotoScore: atual.realPhotoScore
+    };
+}
+
 let clipModel = null;
 async function getClipModel() {
     if (!clipModel) {
@@ -790,6 +863,7 @@ const enrollFace = cadastrarRosto;
 const compareFace = compararRosto;
 const verificarRosto = compararRosto;
 const verifyFace = compararRosto;
+const findFace = buscarRosto;
 
 module.exports = {
     config, analisarImagem, analyzeImage, analisarVideo, analyzeVideo,
@@ -798,5 +872,6 @@ module.exports = {
     adicionarPalavraProibida, addForbiddenWord, removerPalavraProibida, removeForbiddenWord,
     analisarAudio, analyzeAudioText, analisarTextoDeVideo, analyzeVideoText,
     verifyComposeImage, verificarImagem,
-    cadastrarRosto, enrollFace, compararRosto, compareFace, verificarRosto, verifyFace
+    cadastrarRosto, enrollFace, compararRosto, compareFace, verificarRosto, verifyFace,
+    buscarRosto, findFace
 };
