@@ -24,7 +24,10 @@ test('SSRF: hosts privados/loopback/metadata são recusados', () => {
         'http://[fd00::1]/foto.jpg',
         'http://[::ffff:127.0.0.1]/foto.jpg',
         'http://servidor.local/foto.jpg',
-        'http://0.0.0.0/foto.jpg'
+        'http://0.0.0.0/foto.jpg',
+        'http://instance-data/foto.jpg',
+        'http://2130706433/foto.jpg',
+        'http://0x7f000001/foto.jpg'
     ];
     for (const url of recusados) {
         assert.throws(() => internos.validarUrlImagem(url), /SSRF/, url);

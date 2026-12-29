@@ -384,7 +384,7 @@ function lerCorpo(req, res, aoTerminar) {
       recusado = true;
       res.writeHead(413, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, erro: 'Corpo da requisição grande demais (limite de 15MB).' }));
-      req.destroy();
+      req.resume(); // drena o resto sem acumular, sem derrubar o servidor
       return;
     }
     body += chunk;

@@ -94,7 +94,10 @@ try {
 // ==========================================
 // Cada loader memoiza a Promise de carga (internos.memoizarLoader): chamadas
 // simultâneas na estreia compartilham uma carga só, e falha permite retry.
-const getNsfwModel = internos.memoizarLoader(async () => nsfwjs.load());
+const getNsfwModel = internos.memoizarLoader(async () => {
+    getTfNode(); // backend nativo registrado antes do warmup do modelo
+    return nsfwjs.load();
+});
 
 const getHumanModel = internos.memoizarLoader(async () => {
     // require.resolve acha o pacote onde quer que o npm tenha colocado ele (hoisted no
@@ -470,6 +473,7 @@ function extrairFramesDoVideo(inputPath, quantidadeFrames, prefixo) {
             if (encerrado) return;
             encerrado = true;
             try { comando.kill('SIGKILL'); } catch (e) { /* processo já morreu */ }
+            apagarFrames(generatedFiles);
             reject(new Error('Erro ffmpeg: timeout de 120s ao extrair frames do vídeo.'));
         }, 120000);
         comando
@@ -484,6 +488,7 @@ function extrairFramesDoVideo(inputPath, quantidadeFrames, prefixo) {
                 if (encerrado) return;
                 encerrado = true;
                 clearTimeout(temporizador);
+                apagarFrames(generatedFiles);
                 reject(new Error(`Erro ffmpeg: ${err.message}`));
             })
             .screenshots({ timestamps, filename: `${tempPrefix}_%02d.jpg`, folder: tempDir, size: '?x480' });

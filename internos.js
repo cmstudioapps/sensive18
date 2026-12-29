@@ -84,6 +84,9 @@ function ehHostNaoPublico(hostname) {
     if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.home.arpa')) return true;
     if (host.includes(':')) return ehIpv6NaoPublico(host);
     if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return ehIpv4NaoPublico(host);
+    // Nome sem ponto (instance-data, nome de serviço interno/docker) só
+    // resolve dentro de rede privada — URL pública de imagem tem domínio.
+    if (!host.includes('.')) return true;
     return false;
 }
 
