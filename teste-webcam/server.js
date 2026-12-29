@@ -369,6 +369,29 @@ function exibirResultado(data) {
 </body>
 </html>`;
 
+// Ferramenta de teste local: escuta só em 127.0.0.1 (nunca na rede) e limita
+// o corpo das requisições — foto de webcam em base64 cabe folgado em 15MB.
+const LIMITE_CORPO_BYTES = 15 * 1024 * 1024;
+
+function lerCorpo(req, res, aoTerminar) {
+  let body = '';
+  let tamanho = 0;
+  let recusado = false;
+  req.on('data', (chunk) => {
+    if (recusado) return;
+    tamanho += chunk.length;
+    if (tamanho > LIMITE_CORPO_BYTES) {
+      recusado = true;
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, erro: 'Corpo da requisição grande demais (limite de 15MB).' }));
+      req.destroy();
+      return;
+    }
+    body += chunk;
+  });
+  req.on('end', () => { if (!recusado) aoTerminar(body); });
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -377,9 +400,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/comparar') {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', async () => {
+    lerCorpo(req, res, async (body) => {
       try {
         const { imagemAtual, imagemCadastrada, template, options } = JSON.parse(body);
         const segundoParametro = template !== undefined ? template : imagemCadastrada;
@@ -395,9 +416,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/cadastrar') {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', async () => {
+    lerCorpo(req, res, async (body) => {
       try {
         const { imagem, options } = JSON.parse(body);
         const resultado = await moderador.cadastrarRosto(imagem, options || {});
@@ -415,6 +434,6 @@ const server = http.createServer(async (req, res) => {
   res.end('Não encontrado.');
 });
 
-server.listen(PORTA, () => {
+server.listen(PORTA, '127.0.0.1', () => {
   console.log('Servidor de teste rodando em http://localhost:' + PORTA);
 });

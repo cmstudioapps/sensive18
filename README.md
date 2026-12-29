@@ -126,10 +126,14 @@ async function checarVideo() {
   "explicitScore": 0.8710,
   "topCategory": "Hentai",
   "rawPredictions": [ ... ],
-  "details": "Análise baseada no frame mais explícito extraído."
+  "details": "Primeiro frame inseguro detectado.",
+  "framesRequested": 3,
+  "framesGenerated": 3,
+  "framesAnalyzed": 2,
+  "partialCoverage": true
 }
 ```
-*Atenção: A função devolve o JSON exatamente no mesmo padrão de imagens para unificar sua lógica de backend. Os scores retornados correspondem ao pior frame (o frame mais "sujo") encontrado durante o escaneamento do vídeo.*
+*Atenção: A função devolve o JSON exatamente no mesmo padrão de imagens para unificar sua lógica de backend. A varredura para no primeiro frame inseguro (os scores são dele); se todos os frames analisados forem seguros, os scores são do pior frame entre eles. `framesAnalyzed`/`partialCoverage` dizem quantos frames foram realmente analisados. **Se nenhum frame puder ser extraído/analisado, o retorno é `isSafe: false` com `reason: "no-frames"`** — ausência de evidência nunca vira "vídeo seguro". `options.frames` deve ser inteiro entre 1 e 60; outro valor lança erro.*
 
 ---
 
@@ -246,15 +250,17 @@ moderador.config({
 
 ⚠️ **Isto não é 100% offline na primeira vez — e o modelo de toxicidade baixa de novo a cada chamada se `keepModelsInMemory` ficar `false` (o padrão).** Veja a seção **"📡 O que baixa, o que fica em cache, e o que precisa de internet"** logo abaixo para os detalhes de cada modelo (tamanho aproximado, onde fica o cache, e um problema conhecido com o modelo de tradução atual).
 
-#### 3. Modo IA de Contexto Online (Google Perspective)
-Para a análise em tempo real mais poderosa do planeta com peso 0 no seu servidor, nós integramos a biblioteca nativamente com a **Perspective API** (do Google). Basta injetar a chave que o sistema prioriza ela:
+#### 3. Modo IA de Contexto Online (Google Perspective) — ⚠️ DEPRECIADO
+> **O Google encerra a Perspective API em 31/12/2026**, sem extensão. Este modo continua funcionando até lá, mas **não construa nada novo em cima dele**: prefira o modo offline (dicionário) ou o pipeline local de toxicidade. Quando a chamada ao Perspective falha — inclusive depois do encerramento — a lib cai para o modo offline e o retorno vem marcado com `degraded: true` e `fallbackFrom: "perspective-api"`, para você perceber que a análise foi a mais fraca e não a completa. A remoção definitiva do modo virá numa versão major.
+
+Para a análise em tempo real com peso 0 no seu servidor, nós integramos a biblioteca nativamente com a **Perspective API** (do Google). Basta injetar a chave que o sistema prioriza ela:
 ```javascript
 moderador.config({ 
     perspectiveApiKey: 'SUA_API_KEY_AQUI',
     perspectiveThreshold: 0.75 
 });
 ```
-⚠️ **Este modo não é offline em nenhum momento.** Com `perspectiveApiKey` configurada, **todo texto analisado é enviado para os servidores do Google** (API Perspective) a cada chamada de `analisarTexto`/`analyzeText` — não é um download único, é tráfego de rede contínuo, e o conteúdo do usuário sai do seu servidor. Avalie se isso é aceitável para o seu caso de uso (dados pessoais, LGPD, etc.) antes de configurar a chave. Se a chamada ao Google falhar (sem internet, rate limit, erro), a lib cai automaticamente para o modo offline (item 2 ou item 1) — note que isso é só um fallback para falhas, não impede o envio nas chamadas que tiveram sucesso.
+⚠️ **Este modo não é offline em nenhum momento.** Com `perspectiveApiKey` configurada, **todo texto analisado é enviado para os servidores do Google** (API Perspective) a cada chamada de `analisarTexto`/`analyzeText` — não é um download único, é tráfego de rede contínuo, e o conteúdo do usuário sai do seu servidor. Avalie se isso é aceitável para o seu caso de uso (dados pessoais, LGPD, etc.) antes de configurar a chave. Se a chamada ao Google falhar (sem internet, rate limit, erro), a lib cai automaticamente para o modo offline (item 2 ou item 1) e marca o retorno com `degraded: true`/`fallbackFrom: "perspective-api"` — note que isso é só um fallback para falhas, não impede o envio nas chamadas que tiveram sucesso. O texto é enviado com `doNotStore: true` (o Google não deve armazenar o comentário).
 
 #### 📡 O que baixa, o que fica em cache, e o que precisa de internet
 
@@ -295,6 +301,7 @@ async function moderarChat(mensagemUsuario) {
   "badWordsFound": ["[toxicidade-detectada-por-contexto]"],
   "censoredText": "[MENSAGEM RETIDA PELA MODERAÇÃO DE CONTEXTO]",
   "toxicityScore": 0.89,
+  "severeToxicityScore": 0.71,
   "threatScore": 0.95,
   "insultScore": 0.82,
   "profanityScore": 0.12,
@@ -668,7 +675,7 @@ if (resultado.isMatch) {
 - **Isto não é prova de vida.** Mesmo com `requireRealPhoto: true` ligado, a checagem de natureza reprova desenho e anime, mas uma **foto real de uma foto impressa ou de uma tela continua sendo "foto real"** para o classificador e pode enganar a verificação. Isto não é equivalente ao face unlock de um celular moderno, que usa sensores de profundidade. **Sem `requireRealPhoto: true` (o padrão), nem desenho/anime/IA são barrados** — veja a seção 8.
 - **Nunca use isto como única barreira** de uma conta sensível. Combine sempre com PIN/senha de reserva e limite de tentativas — essa parte é responsabilidade do app que usa a lib.
 - **Foto cadastrada e `template` são dado biométrico sensível** (sujeito à LGPD): guarde o template criptografado, com consentimento da pessoa, e ofereça uma forma de apagar/revogar o cadastro. O template não é um hash e não dá para "hashear como senha" — a comparação é aproximada, não exata.
-- **SSRF ao passar link:** nunca passe para `compararRosto`/`cadastrarRosto` uma URL vinda direto de um usuário sem validar antes. Baixar uma URL arbitrária a partir do seu servidor é um risco de SSRF (acesso a endereços internos da sua rede). A lib já protege o download (só http/https, timeout de 10s, limite de 10MB, exige `content-type` de imagem), mas decidir quais domínios são confiáveis é responsabilidade do seu app.
+- **SSRF ao passar link:** baixar uma URL arbitrária a partir do seu servidor é um risco de SSRF (acesso a endereços internos da sua rede). A lib protege o download: só http/https, timeout de 10s, limite real de 10MB lido em stream, `content-type` de imagem, **endereço privado/loopback/link-local/metadata recusado por padrão** (inclusive destino de redirect, revalidado a cada salto) e caminho de rede UNC recusado como "arquivo local". Se o seu servidor busca imagens da própria rede de propósito, ligue `config({ allowPrivateImageUrls: true })` sabendo do risco. Resíduo conhecido: um domínio público que *resolve* para IP privado (DNS rebinding) não é detectado, porque a lib não fixa o IP na conexão — decidir quais domínios são confiáveis continua sendo responsabilidade do seu app.
 
 ---
 

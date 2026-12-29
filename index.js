@@ -8,6 +8,7 @@ const ffmpegStatic = require('ffmpeg-static');
 const leoProfanity = require('leo-profanity');
 const Tesseract = require('tesseract.js');
 const { WaveFile } = require('wavefile');
+const internos = require('./internos');
 
 ffmpeg.setFfmpegPath(ffmpegStatic);
 
@@ -19,7 +20,7 @@ function getTransformers() {
             transformersCore.env.allowLocalModels = true;
             transformersCore.env.useBrowserCache = false;
         } catch (error) {
-            console.error('\n[Sensive18] Falha crítica de ambiente: O motor de Inteligência Artificial Local ("@xenova/transformers") não pôde ser inicializado porque uma de suas dependências nativas (geralmente o "sharp") falhou ao instalar (ex: bloqueio de rede).\n\n--> COMO RESOLVER: Rode o comando abaixo no terminal do seu projeto:\n    npm install --platform=linux --arch=x64 sharp --legacy-peer-deps\n\nAviso: O sistema continuará funcionando no modo offline (Dicionários) sem interrupções.\n');
+            console.error(`\n[Sensive18] Falha crítica de ambiente: O motor de Inteligência Artificial Local ("@xenova/transformers") não pôde ser inicializado porque uma de suas dependências nativas (geralmente o "sharp") falhou ao instalar (ex: bloqueio de rede).\n\n--> COMO RESOLVER: Rode o comando abaixo no terminal do seu projeto:\n    ${internos.comandoInstalarSharp(process.platform, process.arch)}\n\nAviso: O sistema continuará funcionando no modo offline (Dicionários) sem interrupções.\n`);
             throw new Error('Dependência nativa do motor Xenova/Sharp ausente ou corrompida.');
         }
     }
@@ -54,18 +55,16 @@ function getHumanCore() {
     return humanCoreCache;
 }
 
-let nsfwModel = null;
-let humanModel = null;
-let transcriberModel = null;
-let cachedToxicityModel = null;
-let cachedTranslationModel = null;
-
 let currentConfig = {
     threshold: 0.8,
     perspectiveApiKey: null,
     perspectiveThreshold: 0.75,
     useLocalToxicity: false,
-    keepModelsInMemory: false
+    keepModelsInMemory: false,
+    // Por padrão, link de imagem para endereço privado/interno é recusado
+    // (proteção SSRF). Ligue só se o seu servidor busca imagens da própria
+    // rede de propósito (ex.: câmera/IP interno confiável).
+    allowPrivateImageUrls: false
 };
 
 // ==========================================
@@ -93,41 +92,38 @@ try {
 // ==========================================
 // INICIALIZAÇÃO E CONFIGURAÇÃO
 // ==========================================
-async function getNsfwModel() {
-    if (!nsfwModel) nsfwModel = await nsfwjs.load();
-    return nsfwModel;
-}
+// Cada loader memoiza a Promise de carga (internos.memoizarLoader): chamadas
+// simultâneas na estreia compartilham uma carga só, e falha permite retry.
+const getNsfwModel = internos.memoizarLoader(async () => nsfwjs.load());
 
-async function getHumanModel() {
-    if (!humanModel) {
-        // require.resolve acha o pacote onde quer que o npm tenha colocado ele (hoisted no
-        // node_modules raiz do consumidor, ou aninhado aqui dentro) — path.join(__dirname, 'node_modules', ...)
-        // só funcionava no segundo caso, e quebrava silenciosamente (modelo nunca carregava) no primeiro.
-        // Não dá pra resolver '@vladmandic/human/package.json' direto: o "exports" do pacote não
-        // expõe esse subpath. Em vez disso, resolve o entrypoint (dist/human.node.js) e sobe um nível.
-        const humanEntry = require.resolve('@vladmandic/human');
-        const modelPath = 'file://' + path.join(path.dirname(path.dirname(humanEntry)), 'models');
+const getHumanModel = internos.memoizarLoader(async () => {
+    // require.resolve acha o pacote onde quer que o npm tenha colocado ele (hoisted no
+    // node_modules raiz do consumidor, ou aninhado aqui dentro) — path.join(__dirname, 'node_modules', ...)
+    // só funcionava no segundo caso, e quebrava silenciosamente (modelo nunca carregava) no primeiro.
+    // Não dá pra resolver '@vladmandic/human/package.json' direto: o "exports" do pacote não
+    // expõe esse subpath. Em vez disso, resolve o entrypoint (dist/human.node.js) e sobe um nível.
+    // A URL sai de pathToFileURL: 'file://' + path.join gerava file://C:\... no Windows.
+    const humanEntry = require.resolve('@vladmandic/human');
+    const modelPath = internos.urlDosModelosHuman(humanEntry);
 
-        getTfNode(); // garante que o backend tensorflow (nativo) já está registrado
+    getTfNode(); // garante que o backend tensorflow (nativo) já está registrado
 
-        const humanCore = getHumanCore();
-        const HumanClass = humanCore.Human || humanCore;
+    const humanCore = getHumanCore();
+    const HumanClass = humanCore.Human || humanCore;
 
-        humanModel = new HumanClass({
-            backend: 'tensorflow', modelBasePath: modelPath,
-            face: { enabled: true, detector: { return: true }, mesh: { enabled: false }, iris: { enabled: false }, emotion: { enabled: false }, description: { enabled: true } },
-            body: { enabled: false }, hand: { enabled: false }, object: { enabled: false }, gesture: { enabled: false }, segmentation: { enabled: false }
-        });
-        await humanModel.load();
-    }
-    return humanModel;
-}
+    const modelo = new HumanClass({
+        backend: 'tensorflow', modelBasePath: modelPath,
+        face: { enabled: true, detector: { return: true }, mesh: { enabled: false }, iris: { enabled: false }, emotion: { enabled: false }, description: { enabled: true } },
+        body: { enabled: false }, hand: { enabled: false }, object: { enabled: false }, gesture: { enabled: false }, segmentation: { enabled: false }
+    });
+    await modelo.load();
+    return modelo;
+});
 
-async function getTranscriberModel() {
+const getTranscriberModel = internos.memoizarLoader(async () => {
     const { pipeline } = getTransformers();
-    if (!transcriberModel) transcriberModel = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny');
-    return transcriberModel;
-}
+    return pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny');
+});
 
 function config(options = {}) {
     if (options.threshold !== undefined) currentConfig.threshold = options.threshold;
@@ -135,37 +131,61 @@ function config(options = {}) {
     if (options.perspectiveThreshold !== undefined) currentConfig.perspectiveThreshold = options.perspectiveThreshold;
     if (options.useLocalToxicity !== undefined) currentConfig.useLocalToxicity = options.useLocalToxicity;
     if (options.keepModelsInMemory !== undefined) currentConfig.keepModelsInMemory = options.keepModelsInMemory;
+    if (options.allowPrivateImageUrls !== undefined) {
+        if (typeof options.allowPrivateImageUrls !== 'boolean') {
+            throw new Error('config.allowPrivateImageUrls deve ser true ou false.');
+        }
+        currentConfig.allowPrivateImageUrls = options.allowPrivateImageUrls;
+    }
 }
-
-const TAMANHO_MAXIMO_DOWNLOAD_IMAGEM = 10 * 1024 * 1024;
 
 function pareceBase64Puro(str) {
     return /^[A-Za-z0-9+/]+={0,2}$/.test(str) && str.length % 4 === 0 && str.length > 100;
 }
 
-async function baixarImagemDeLink(url) {
-    const protocolo = url.toLowerCase();
-    if (!protocolo.startsWith('http://') && !protocolo.startsWith('https://')) {
-        throw new Error('Protocolo de link inválido para imagem: apenas http e https são suportados.');
+async function baixarImagemDeLink(urlBruta) {
+    // Redirect é seguido manualmente (máx. 5) para revalidar cada destino:
+    // um link público redirecionando para a rede interna é SSRF do mesmo jeito.
+    let url = internos.validarUrlImagem(urlBruta, currentConfig);
+    for (let salto = 0; salto <= 5; salto++) {
+        const resposta = await fetch(url, { signal: AbortSignal.timeout(10000), redirect: 'manual' });
+        if (resposta.status >= 300 && resposta.status < 400) {
+            const destino = resposta.headers.get('location');
+            if (!destino) throw new Error(`Falha ao baixar imagem do link (HTTP ${resposta.status} sem destino).`);
+            if (salto === 5) throw new Error('O link da imagem redireciona vezes demais.');
+            url = internos.validarUrlImagem(new URL(destino, url).href, currentConfig);
+            continue;
+        }
+        if (!resposta.ok) {
+            throw new Error(`Falha ao baixar imagem do link (HTTP ${resposta.status}).`);
+        }
+        const contentType = resposta.headers.get('content-type');
+        if (!internos.contentTypeEhImagem(contentType)) {
+            throw new Error(`O link não aponta para uma imagem (content-type: ${contentType}).`);
+        }
+        const contentLength = resposta.headers.get('content-length');
+        if (contentLength && parseInt(contentLength, 10) > internos.TAMANHO_MAXIMO_DOWNLOAD_IMAGEM) {
+            throw new Error('A imagem do link excede o limite de 10MB.');
+        }
+        // Leitura em stream cortando no limite: o corpo inteiro nunca é
+        // alocado antes da checagem (content-length pode faltar ou mentir).
+        return internos.lerCorpoLimitado(resposta, internos.TAMANHO_MAXIMO_DOWNLOAD_IMAGEM);
     }
-    const resposta = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    if (!resposta.ok) {
-        throw new Error(`Falha ao baixar imagem do link (HTTP ${resposta.status}).`);
+    throw new Error('O link da imagem redireciona vezes demais.');
+}
+
+function lerArquivoLocal(caminho) {
+    // UNC (\\servidor\share ou //servidor/share) abriria SMB para host
+    // arbitrário só de checar existência — recusado antes de tocar no disco.
+    if (internos.ehCaminhoUNC(caminho)) {
+        throw new Error('Caminho de rede (UNC) não é aceito como imagem local.');
     }
-    const contentType = resposta.headers.get('content-type');
-    if (contentType && !contentType.startsWith('image/')) {
-        throw new Error(`O link não aponta para uma imagem (content-type: ${contentType}).`);
+    const stat = fs.statSync(caminho);
+    if (!stat.isFile()) {
+        throw new Error('O caminho informado não é um arquivo de imagem regular.');
     }
-    const contentLength = resposta.headers.get('content-length');
-    if (contentLength && parseInt(contentLength, 10) > TAMANHO_MAXIMO_DOWNLOAD_IMAGEM) {
-        throw new Error('A imagem do link excede o limite de 10MB.');
-    }
-    const arrayBuffer = await resposta.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    if (buffer.length > TAMANHO_MAXIMO_DOWNLOAD_IMAGEM) {
-        throw new Error('A imagem do link excede o limite de 10MB.');
-    }
-    return buffer;
+    internos.validarTamanhoEntrada(stat.size);
+    return fs.readFileSync(caminho);
 }
 
 async function decodificarEntrada(input) {
@@ -174,16 +194,19 @@ async function decodificarEntrada(input) {
         if (input.startsWith('data:image')) {
             const base64 = input.replace(/^data:image\/\w+;base64,/, '');
             buffer = Buffer.from(base64, 'base64');
+            internos.validarTamanhoEntrada(buffer.length);
         } else if (/^https?:\/\//i.test(input)) {
             buffer = await baixarImagemDeLink(input);
-        } else if (fs.existsSync(input)) {
-            buffer = fs.readFileSync(input);
+        } else if (!internos.ehCaminhoUNC(input) && fs.existsSync(input)) {
+            buffer = lerArquivoLocal(input);
         } else if (pareceBase64Puro(input)) {
             buffer = Buffer.from(input, 'base64');
+            internos.validarTamanhoEntrada(buffer.length);
         } else {
-            buffer = fs.readFileSync(input);
+            buffer = lerArquivoLocal(input);
         }
     } else if (Buffer.isBuffer(input)) {
+        internos.validarTamanhoEntrada(input.length);
         buffer = input;
     } else {
         throw new Error('Entrada inválida.');
@@ -194,6 +217,10 @@ async function decodificarEntrada(input) {
 // ==========================================
 // FUNÇÕES DE TEXTO E PIPELINE LOCAL
 // ==========================================
+// Loaders memoizados do pipeline local (só usados com keepModelsInMemory).
+let obterModeloToxicidadeCache = null;
+let obterModeloTraducaoCache = null;
+
 async function runLocalToxicityPipeline(texto) {
     let tModel = null;
     let trModel = null;
@@ -214,10 +241,18 @@ async function runLocalToxicityPipeline(texto) {
     
     try {
         if (currentConfig.keepModelsInMemory) {
-            if (!cachedToxicityModel) cachedToxicityModel = await toxicityCore.load(currentConfig.perspectiveThreshold);
-            if (!cachedTranslationModel) cachedTranslationModel = await pipeline('translation', 'Xenova/opus-mt-ROMANCE-en');
-            tModel = cachedToxicityModel;
-            trModel = cachedTranslationModel;
+            if (!obterModeloToxicidadeCache) {
+                obterModeloToxicidadeCache = internos.memoizarLoader(
+                    () => toxicityCore.load(currentConfig.perspectiveThreshold)
+                );
+            }
+            if (!obterModeloTraducaoCache) {
+                obterModeloTraducaoCache = internos.memoizarLoader(
+                    () => pipeline('translation', 'Xenova/opus-mt-ROMANCE-en')
+                );
+            }
+            tModel = await obterModeloToxicidadeCache();
+            trModel = await obterModeloTraducaoCache();
         } else {
             // Lazy load - não cacheia na variável global
             tModel = await toxicityCore.load(currentConfig.perspectiveThreshold);
@@ -251,16 +286,34 @@ async function runLocalToxicityPipeline(texto) {
 
 async function avaliarNoGooglePerspective(texto) {
     return new Promise((resolve, reject) => {
-        const payload = JSON.stringify({ comment: { text: texto }, languages: ['pt', 'en'], requestedAttributes: { TOXICITY: {}, SEVERE_TOXICITY: {}, INSULT: {}, PROFANITY: {}, THREAT: {} }});
-        const req = https.request({ hostname: 'commentanalyzer.googleapis.com', port: 443, path: `/v1alpha1/comments:analyze?key=${currentConfig.perspectiveApiKey}`, method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': payload.length } }, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
+        const payload = internos.montarPayloadPerspective(texto);
+        const req = https.request({
+            hostname: 'commentanalyzer.googleapis.com',
+            port: 443,
+            path: `/v1alpha1/comments:analyze?key=${encodeURIComponent(currentConfig.perspectiveApiKey)}`,
+            method: 'POST',
+            // Content-Length é em BYTES: payload.length conta caracteres e
+            // truncava o JSON justamente em texto acentuado (português!).
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+        }, (res) => {
+            const pedacos = [];
+            let total = 0;
+            res.on('data', (chunk) => {
+                total += chunk.length;
+                if (total > 1024 * 1024) {
+                    req.destroy(new Error('Resposta do Perspective grande demais.'));
+                    return;
+                }
+                pedacos.push(chunk);
+            });
             res.on('end', () => {
                 if (res.statusCode >= 200 && res.statusCode < 300) {
-                    try { resolve(JSON.parse(data)); } catch (e) { reject(new Error('Parse error.')); }
+                    try { resolve(JSON.parse(Buffer.concat(pedacos).toString('utf8'))); }
+                    catch (e) { reject(new Error('Parse error.')); }
                 } else { reject(new Error(`Code ${res.statusCode}`)); }
             });
         });
+        req.setTimeout(10000, () => req.destroy(new Error('Timeout na chamada ao Perspective.')));
         req.on('error', (e) => reject(e));
         req.write(payload);
         req.end();
@@ -279,25 +332,37 @@ function analisarTextoOffline(texto) {
 
 async function analisarTexto(texto, options = {}) {
     if (typeof texto !== 'string') throw new Error('A entrada para análise de texto deve ser uma String.');
-    
-    // Nível 1: API do Google (Extrema Leveza e Rapidez)
+
+    // Se o Perspective estava configurado e falhou, o resultado vem de um
+    // modo mais fraco: isso vai explícito no retorno (degraded/fallbackFrom),
+    // para quem só lê isSafe não achar que a análise foi a completa. Importa
+    // ainda mais porque o Perspective é encerrado pelo Google em 31/12/2026.
+    let degradadoDoPerspective = false;
+    const marcarDegradacao = (resultado) => degradadoDoPerspective
+        ? { ...resultado, degraded: true, fallbackFrom: 'perspective-api' }
+        : resultado;
+
+    // Nível 1: API do Google Perspective (depreciado: serviço acaba em 31/12/2026)
     if (currentConfig.perspectiveApiKey && !options.forceOffline) {
         try {
             const googleRes = await avaliarNoGooglePerspective(texto);
-            const toxicity = googleRes.attributeScores.TOXICITY.summaryScore.value;
-            const severeToxicity = googleRes.attributeScores.SEVERE_TOXICITY.summaryScore.value;
-            const threat = googleRes.attributeScores.THREAT.summaryScore.value;
-            const worstScore = Math.max(toxicity, severeToxicity, threat);
-            const isSafe = worstScore < currentConfig.perspectiveThreshold;
-            
+            const scores = internos.extrairScoresPerspective(googleRes);
+            const isSafe = scores.worstScore < currentConfig.perspectiveThreshold;
+
             return {
                 isSafe,
                 badWordsFound: isSafe ? [] : ['[toxicidade-detectada-por-contexto]'],
                 censoredText: isSafe ? texto : '[MENSAGEM RETIDA PELA MODERAÇÃO DE CONTEXTO]',
+                toxicityScore: scores.toxicityScore,
+                severeToxicityScore: scores.severeToxicityScore,
+                threatScore: scores.threatScore,
+                insultScore: scores.insultScore,
+                profanityScore: scores.profanityScore,
                 source: 'perspective-api'
             };
         } catch (error) {
-            console.warn(`Sensive18 Aviso: Google Perspective falhou. Fallback acionado.`);
+            degradadoDoPerspective = true;
+            console.warn(`Sensive18 Aviso: Google Perspective falhou. Fallback acionado (resultado degradado).`);
         }
     }
     
@@ -306,12 +371,12 @@ async function analisarTexto(texto, options = {}) {
         try {
             const pipelineRes = await runLocalToxicityPipeline(texto);
             if (!pipelineRes.isSafe) {
-                return {
+                return marcarDegradacao({
                     isSafe: false,
                     badWordsFound: ['[toxicidade-detectada-localmente: ' + pipelineRes.reasons.join(', ') + ']'],
                     censoredText: '[MENSAGEM RETIDA PELA MODERAÇÃO LOCAL DE CONTEXTO]',
                     source: 'offline-toxicity-pipeline'
-                };
+                });
             }
             // Se o pipeline local considerou seguro, ainda validamos com o dicionário por garantia (Nível 3)
         } catch (error) {
@@ -320,7 +385,7 @@ async function analisarTexto(texto, options = {}) {
     }
     
     // Nível 3: Fallback Final (Dicionário regex ultrarrápido offline)
-    return analisarTextoOffline(texto);
+    return marcarDegradacao(analisarTextoOffline(texto));
 }
 
 // ... [restante do código (analisarTextoDeImagem, analisarAudio, imagens, video, etc) inalterado]
@@ -330,7 +395,7 @@ async function analisarTextoDeImagem(input) {
     try {
         const { data: { text } } = await Tesseract.recognize(buffer, 'eng+por');
         const analiseTexto = await analisarTexto(text.trim());
-        return { isSafe: analiseTexto.isSafe, badWordsFound: analiseTexto.badWordsFound, extractedText: text.trim(), censoredText: analiseTexto.censoredText, source: analiseTexto.source };
+        return { isSafe: analiseTexto.isSafe, badWordsFound: analiseTexto.badWordsFound, extractedText: text.trim(), censoredText: analiseTexto.censoredText, source: analiseTexto.source, ...(analiseTexto.degraded ? { degraded: true, fallbackFrom: analiseTexto.fallbackFrom } : {}) };
     } catch (error) { throw new Error(`Falha no OCR: ${error.message}`); }
 }
 
@@ -366,7 +431,7 @@ async function analisarAudio(inputPath) {
         const transcriber = await getTranscriberModel();
         const result = await transcriber(audioData);
         const analiseTexto = await analisarTexto(result.text.trim());
-        return { isSafe: analiseTexto.isSafe, transcription: result.text.trim(), badWordsFound: analiseTexto.badWordsFound, censoredText: analiseTexto.censoredText, source: analiseTexto.source };
+        return { isSafe: analiseTexto.isSafe, transcription: result.text.trim(), badWordsFound: analiseTexto.badWordsFound, censoredText: analiseTexto.censoredText, source: analiseTexto.source, ...(analiseTexto.degraded ? { degraded: true, fallbackFrom: analiseTexto.fallbackFrom } : {}) };
     } finally {
         if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
     }
@@ -391,35 +456,91 @@ async function analisarImagem(input, options = {}) {
     }
 }
 
-async function analisarVideo(inputPath, options = {}) {
-    if (typeof inputPath !== 'string') throw new Error('Input deve ser caminho local.');
-    const framesToExtract = options.frames || 3;
-    const tempDir = os.tmpdir(); const tempPrefix = `sensive18_vid_${Date.now()}`;
-
+// Extrai frames com ffmpeg e devolve os caminhos gerados. Timeout de 120s
+// matando o processo: ffmpeg travado não pode pendurar a chamada para sempre.
+function extrairFramesDoVideo(inputPath, quantidadeFrames, prefixo) {
+    const tempDir = os.tmpdir();
+    const tempPrefix = `${prefixo}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const timestamps = internos.timestampsDosFrames(quantidadeFrames);
     return new Promise((resolve, reject) => {
         let generatedFiles = [];
-        const timestamps = [];
-        if (framesToExtract === 1) timestamps.push('50%');
-        else { const step = 80 / Math.max(1, framesToExtract - 1); for (let i = 0; i < framesToExtract; i++) timestamps.push(`${Math.round(10 + i * step)}%`); }
-
-        ffmpeg(inputPath).on('filenames', (f) => { generatedFiles = f.map(x => path.join(tempDir, x)); }).on('end', async () => {
-            let worstAnalysis = null; let isVideoSafe = true;
-            try {
-                for (const framePath of generatedFiles) {
-                    if (!fs.existsSync(framePath)) continue;
-                    const analise = await analisarImagem(fs.readFileSync(framePath), options);
-                    if (!worstAnalysis || analise.explicitScore > worstAnalysis.explicitScore) worstAnalysis = analise;
-                    if (!analise.isSafe) { isVideoSafe = false; break; }
-                }
-                for (const framePath of generatedFiles) if (fs.existsSync(framePath)) fs.unlinkSync(framePath);
-                if (!worstAnalysis) worstAnalysis = { isSafe: true, explicitScore: 0, topCategory: 'Neutral', rawPredictions: [] };
-                resolve({ isSafe: isVideoSafe, explicitScore: worstAnalysis.explicitScore, topCategory: worstAnalysis.topCategory, rawPredictions: worstAnalysis.rawPredictions, details: 'Pior frame detectado.' });
-            } catch (error) {
-                for (const framePath of generatedFiles) if (fs.existsSync(framePath)) fs.unlinkSync(framePath);
-                reject(new Error(`Erro video: ${error.message}`));
-            }
-        }).on('error', (err) => reject(new Error(`Erro ffmpeg: ${err.message}`))).screenshots({ timestamps, filename: `${tempPrefix}_%02d.jpg`, folder: tempDir, size: '?x480' });
+        let encerrado = false;
+        const comando = ffmpeg(inputPath);
+        const temporizador = setTimeout(() => {
+            if (encerrado) return;
+            encerrado = true;
+            try { comando.kill('SIGKILL'); } catch (e) { /* processo já morreu */ }
+            reject(new Error('Erro ffmpeg: timeout de 120s ao extrair frames do vídeo.'));
+        }, 120000);
+        comando
+            .on('filenames', (f) => { generatedFiles = f.map(x => path.join(tempDir, x)); })
+            .on('end', () => {
+                if (encerrado) return;
+                encerrado = true;
+                clearTimeout(temporizador);
+                resolve(generatedFiles);
+            })
+            .on('error', (err) => {
+                if (encerrado) return;
+                encerrado = true;
+                clearTimeout(temporizador);
+                reject(new Error(`Erro ffmpeg: ${err.message}`));
+            })
+            .screenshots({ timestamps, filename: `${tempPrefix}_%02d.jpg`, folder: tempDir, size: '?x480' });
     });
+}
+
+function apagarFrames(generatedFiles) {
+    for (const framePath of generatedFiles) {
+        try { if (fs.existsSync(framePath)) fs.unlinkSync(framePath); } catch (e) { /* limpeza nunca lança */ }
+    }
+}
+
+async function analisarVideo(inputPath, options = {}) {
+    if (typeof inputPath !== 'string') throw new Error('Input deve ser caminho local.');
+    const framesToExtract = internos.validarFrames(options.frames);
+    const generatedFiles = await extrairFramesDoVideo(inputPath, framesToExtract, 'sensive18_vid');
+    try {
+        let worstAnalysis = null;
+        let framesAnalisados = 0;
+        for (const framePath of generatedFiles) {
+            if (!fs.existsSync(framePath)) continue;
+            const analise = await analisarImagem(fs.readFileSync(framePath), options);
+            framesAnalisados++;
+            if (!worstAnalysis || analise.explicitScore > worstAnalysis.explicitScore) worstAnalysis = analise;
+            if (!analise.isSafe) break;
+        }
+        const cobertura = {
+            framesRequested: framesToExtract,
+            framesGenerated: generatedFiles.length,
+            framesAnalyzed: framesAnalisados,
+            partialCoverage: framesAnalisados < framesToExtract
+        };
+        // Fail-closed: nenhum frame analisado NÃO é "vídeo seguro" — é ausência
+        // de evidência. Antes isso resolvia isSafe: true.
+        if (!worstAnalysis) {
+            return {
+                isSafe: false, explicitScore: 0, topCategory: 'Unknown', rawPredictions: [],
+                reason: 'no-frames',
+                details: 'Nenhum frame pôde ser extraído/analisado; vídeo não considerado seguro.',
+                ...cobertura
+            };
+        }
+        return {
+            isSafe: worstAnalysis.isSafe,
+            explicitScore: worstAnalysis.explicitScore,
+            topCategory: worstAnalysis.topCategory,
+            rawPredictions: worstAnalysis.rawPredictions,
+            details: worstAnalysis.isSafe
+                ? 'Pior frame detectado entre os frames analisados.'
+                : 'Primeiro frame inseguro detectado.',
+            ...cobertura
+        };
+    } catch (error) {
+        throw new Error(`Erro video: ${error.message}`);
+    } finally {
+        apagarFrames(generatedFiles);
+    }
 }
 
 function calculateCosineSimilarity(vecA, vecB) {
@@ -453,41 +574,42 @@ async function estimarIdade(input, options = {}) {
 
 async function estimarIdadeVideo(inputPath, options = {}) {
     if (typeof inputPath !== 'string') throw new Error('Path inválido.');
-    const framesToExtract = options.frames || 3;
-    const tempDir = os.tmpdir(); const tempPrefix = `sensive18_vidface_${Date.now()}`;
-    return new Promise((resolve, reject) => {
-        let generatedFiles = [];
-        const timestamps = [];
-        if (framesToExtract === 1) timestamps.push('50%');
-        else { const step = 80 / Math.max(1, framesToExtract - 1); for (let i = 0; i < framesToExtract; i++) timestamps.push(`${Math.round(10 + i * step)}%`); }
-
-        ffmpeg(inputPath).on('filenames', (f) => { generatedFiles = f.map(x => path.join(tempDir, x)); }).on('end', async () => {
-            let allFaces = []; let uniquePeople = [];
-            try {
-                for (const framePath of generatedFiles) {
-                    if (!fs.existsSync(framePath)) continue;
-                    // Força includeDescriptor independente do que o chamador passou: a deduplicação de
-                    // pessoas únicas abaixo depende do descriptor, que de qualquer forma é removido de
-                    // cleanFaces antes do retorno.
-                    const analiseFrame = await estimarIdade(fs.readFileSync(framePath), { ...options, includeDescriptor: true });
-                    for (const face of analiseFrame.faces) {
-                        allFaces.push(face);
-                        let isNewPerson = true;
-                        for (const kp of uniquePeople) {
-                            if (face.descriptor && kp.descriptor && calculateCosineSimilarity(face.descriptor, kp.descriptor) > 0.6) { isNewPerson = false; break; }
-                        }
-                        if (isNewPerson) uniquePeople.push(face);
-                    }
+    const framesToExtract = internos.validarFrames(options.frames);
+    const generatedFiles = await extrairFramesDoVideo(inputPath, framesToExtract, 'sensive18_vidface');
+    try {
+        let allFaces = []; let uniquePeople = []; let framesAnalisados = 0;
+        for (const framePath of generatedFiles) {
+            if (!fs.existsSync(framePath)) continue;
+            // Força includeDescriptor independente do que o chamador passou: a deduplicação de
+            // pessoas únicas abaixo depende do descriptor, que de qualquer forma é removido de
+            // cleanFaces antes do retorno.
+            const analiseFrame = await estimarIdade(fs.readFileSync(framePath), { ...options, includeDescriptor: true });
+            framesAnalisados++;
+            for (const face of analiseFrame.faces) {
+                allFaces.push(face);
+                let isNewPerson = true;
+                for (const kp of uniquePeople) {
+                    if (face.descriptor && kp.descriptor && calculateCosineSimilarity(face.descriptor, kp.descriptor) > 0.6) { isNewPerson = false; break; }
                 }
-                for (const framePath of generatedFiles) if (fs.existsSync(framePath)) fs.unlinkSync(framePath);
-                const cleanFaces = allFaces.map(f => { const { descriptor, ...safeFace } = f; return safeFace; });
-                resolve({ hasFaces: cleanFaces.length > 0, faceCountTotal: cleanFaces.length, uniquePeopleCount: uniquePeople.length, faces: cleanFaces });
-            } catch (error) {
-                for (const framePath of generatedFiles) if (fs.existsSync(framePath)) fs.unlinkSync(framePath);
-                reject(new Error(`Erro video: ${error.message}`));
+                if (isNewPerson) uniquePeople.push(face);
             }
-        }).on('error', (err) => reject(new Error(`Erro ffmpeg: ${err.message}`))).screenshots({ timestamps, filename: `${tempPrefix}_%02d.jpg`, folder: tempDir, size: '?x480' });
-    });
+        }
+        const cleanFaces = allFaces.map(f => { const { descriptor, ...safeFace } = f; return safeFace; });
+        return {
+            hasFaces: cleanFaces.length > 0,
+            faceCountTotal: cleanFaces.length,
+            uniquePeopleCount: uniquePeople.length,
+            faces: cleanFaces,
+            framesRequested: framesToExtract,
+            framesGenerated: generatedFiles.length,
+            framesAnalyzed: framesAnalisados,
+            partialCoverage: framesAnalisados < framesToExtract
+        };
+    } catch (error) {
+        throw new Error(`Erro video: ${error.message}`);
+    } finally {
+        apagarFrames(generatedFiles);
+    }
 }
 
 // ==========================================
@@ -812,14 +934,10 @@ async function buscarRosto(imagemAtual, templatesCadastrados, options = {}) {
     };
 }
 
-let clipModel = null;
-async function getClipModel() {
-    if (!clipModel) {
-        const { pipeline } = getTransformers();
-        clipModel = await pipeline('zero-shot-image-classification', 'Xenova/clip-vit-base-patch32');
-    }
-    return clipModel;
-}
+const getClipModel = internos.memoizarLoader(async () => {
+    const { pipeline } = getTransformers();
+    return pipeline('zero-shot-image-classification', 'Xenova/clip-vit-base-patch32');
+});
 
 /**
  * Analisa a natureza visual de uma imagem.
