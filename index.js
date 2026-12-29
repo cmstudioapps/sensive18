@@ -806,7 +806,15 @@ async function extrairDescriptorUnico(input, options = {}) {
         }
     }
 
-    const analiseIdade = await estimarIdade(buffer);
+    let analiseIdade;
+    try {
+        analiseIdade = await estimarIdade(buffer);
+    } catch (e) {
+        // Imagem que o decoder não lê (corrompida, formato não suportado,
+        // pequena demais) é resultado tratado, não exceção: quem cadastra/
+        // compara recebe success:false com motivo, igual aos outros casos.
+        return { ok: false, faceCount: 0, reason: 'invalid-image', imageType, realPhotoScore };
+    }
 
     if (analiseIdade.faceCount === 0) {
         return { ok: false, faceCount: 0, reason: 'no-face', imageType };
