@@ -670,7 +670,7 @@ async function estimarIdade(input, options = {}) {
         const result = await filaHuman(() => loadedHuman.detect(imageTensor));
         const faces = (result.face || []).map(f => {
             const rawAge = f.age || 0;
-            const faceResult = { age: Math.round(rawAge), gender: f.gender, genderScore: f.genderScore, box: f.box };
+            const faceResult = { age: Math.round(rawAge), gender: f.gender, genderScore: f.genderScore, box: f.box, boxRaw: f.boxRaw };
             if (includeDescriptor) faceResult.descriptor = f.embedding || f.descriptor;
             if (options.underAgeCheck !== undefined) {
                 faceResult.isUnderAge = rawAge < options.underAgeCheck;
@@ -828,7 +828,7 @@ async function extrairDescriptorUnico(input, options = {}) {
         return { ok: false, faceCount: 1, reason: 'no-descriptor', imageType };
     }
 
-    return { ok: true, faceCount: 1, descriptor: Array.from(descritorBruto), imageType, realPhotoScore };
+    return { ok: true, faceCount: 1, descriptor: Array.from(descritorBruto), imageType, realPhotoScore, faceBox: analiseIdade.faces[0].box, faceBoxRaw: analiseIdade.faces[0].boxRaw };
 }
 
 /**
@@ -1033,7 +1033,8 @@ async function buscarRosto(imagemAtual, templatesCadastrados, options = {}) {
     if (!atual.ok) {
         return {
             isMatch: false, bestMatch: null, matches: [], threshold, faceCount: atual.faceCount,
-            reason: atual.reason, imageType: atual.imageType, realPhotoScore: atual.realPhotoScore
+            reason: atual.reason, imageType: atual.imageType, realPhotoScore: atual.realPhotoScore,
+            faceBoxRaw: atual.faceBoxRaw || null
         };
     }
 
